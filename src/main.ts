@@ -264,11 +264,7 @@ app.innerHTML = `
     </div>
 
     <footer class="player">
-      <div class="wave-strip" id="player-line" aria-hidden="true">
-        <canvas class="wave-strip__canvas" id="player-wave-canvas"></canvas>
-        <span class="wave-strip__layer wave-strip__layer--base"></span>
-        <span class="wave-strip__layer wave-strip__layer--fill"></span>
-      </div>
+      <div class="player__line" id="player-line" aria-hidden="true"><span class="player__line-fill" id="player-line-fill"></span></div>
       <div class="now-playing" tabindex="0" aria-label="Abrir reproducción completa">
         <div class="now-playing__art">
           <img id="np-cover" class="cover now-playing__cover" data-cover-size="56" alt="" />
@@ -669,7 +665,7 @@ function applyGlobalAccent(track?: Track) {
   if (!track) {
     window.clearTimeout(flashTimer);
     document.querySelector(".app")?.classList.remove("theme-flash");
-    $<HTMLElement>("#player-line").style.setProperty("--p", "0");
+    $<HTMLElement>("#player-line-fill").style.width = "0%";
     $<HTMLElement>("#np-wave").style.setProperty("--p", "0");
     for (const name of ["--c1", "--c2", "--c3", "--accent", "--accent-bright", "--text-on-accent", "--hero-accent", "--hero-glow"]) {
       root.style.removeProperty(name);
@@ -1303,7 +1299,7 @@ function renderTrackInfo(rebuildQueue: boolean) {
   if (rebuildQueue) {
     renderRating();
     renderQueue();
-    if (track) paintWave($<HTMLElement>("#player-line"), track.id);
+
   }
   if (track) void loadLyrics(track.id);
   if (npViewOpen && rebuildQueue) updateNowPlayingTrack();
@@ -1401,7 +1397,7 @@ function renderProgress() {
   }
   setVar(seek, "--fill", percent);
   const progress = String(Math.min(1, Math.max(0, ratio)));
-  setVar($<HTMLElement>("#player-line"), "--p", progress);
+  $<HTMLElement>("#player-line-fill").style.width = percent;
   if (npViewOpen) {
     setVar($<HTMLElement>("#np-wave"), "--p", progress);
     setText($<HTMLElement>("#np-time-current"), formatTime(player.audio.currentTime));
@@ -2432,7 +2428,7 @@ function bindEvents() {
   seekInput.onpointerup = () => { seeking = false; };
   seekInput.oninput = (event) => {
     const ratio = Number((event.target as HTMLInputElement).value) / 1000;
-    if (ratio < lastSeekRatio - 0.005) $<HTMLElement>("#player-line").style.setProperty("--p", "0");
+    if (ratio < lastSeekRatio - 0.005) $<HTMLElement>("#player-line-fill").style.width = "0%";
     lastSeekRatio = ratio;
     player.seek(ratio);
   };
@@ -2626,7 +2622,6 @@ async function start() {
     const observer = new ResizeObserver(() => {
       window.clearTimeout(waveResizeTimer);
       waveResizeTimer = window.setTimeout(() => {
-        if (player.current) paintWave($<HTMLElement>("#player-line"), player.current.id);
         if (npViewOpen && player.current) paintWave($<HTMLElement>("#np-wave"), player.current.id);
         if (npViewOpen && lyricsSynced && lyricLines.length) {
           cacheLyricOffsets();
@@ -2634,7 +2629,6 @@ async function start() {
         }
       }, 120);
     });
-    observer.observe($<HTMLElement>("#player-line"));
     observer.observe($<HTMLElement>("#np-wave"));
     observer.observe($<HTMLElement>("#np-lyrics"));
   }

@@ -856,7 +856,8 @@ kbd {
   background: var(--np-tint);
   clip-path: inset(0 calc(100% - var(--p) * 100%) 0 0);
 }
-#player-line { position: absolute; left: 24px; right: 24px; top: 50%; transform: translateY(-50%); height: 18px; opacity: .7; z-index: 0; }
+#player-line { position: absolute; top: 0; left: 24px; right: 24px; height: 3px; border-radius: 0 0 3px 3px; background: rgba(255,255,255,.12); pointer-events: none; z-index: 3; }
+.player__line-fill { display: block; height: 100%; width: 0; border-radius: 0 0 3px 3px; background: var(--text); }
 .player > * { position: relative; z-index: 1; min-width: 0; }
 
 .now-playing {
