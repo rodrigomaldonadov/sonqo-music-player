@@ -833,7 +833,7 @@ kbd {
   align-items: center;
   padding: 12px 24px;
   border-radius: 26px;
-  border: 1px solid color-mix(in srgb, var(--c2) 20%, rgba(255,255,255,.14));
+  border: 1px solid rgba(255,255,255,.1);
   background:
     radial-gradient(460px 140px at 28% -60%, color-mix(in srgb, var(--c1) 26%, transparent), transparent 72%),
     radial-gradient(520px 170px at 94% 130%, color-mix(in srgb, var(--c3) 16%, transparent), transparent 70%),
@@ -856,8 +856,15 @@ kbd {
   background: var(--np-tint);
   clip-path: inset(0 calc(100% - var(--p) * 100%) 0 0);
 }
-#player-line { position: absolute; top: 0; left: 24px; right: 24px; height: 3px; border-radius: 0 0 3px 3px; background: rgba(255,255,255,.12); pointer-events: none; z-index: 3; }
-.player__line-fill { display: block; height: 100%; width: 0; border-radius: 0 0 3px 3px; background: var(--text); }
+.player::after {
+  content: ""; position: absolute; inset: -1px; z-index: 0; pointer-events: none;
+  padding: 1px; border-radius: 26px;
+  background: conic-gradient(from 0deg, var(--c1) 0deg, var(--c2) calc(var(--p) * 180deg), var(--c3) calc(var(--p) * 360deg), transparent calc(var(--p) * 360deg));
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--c1) 65%, transparent)) drop-shadow(0 0 12px color-mix(in srgb, var(--c2) 40%, transparent));
+}
 .player > * { position: relative; z-index: 1; min-width: 0; }
 
 .now-playing {

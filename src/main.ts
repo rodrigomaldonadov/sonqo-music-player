@@ -264,7 +264,6 @@ app.innerHTML = `
     </div>
 
     <footer class="player">
-      <div class="player__line" id="player-line" aria-hidden="true"><span class="player__line-fill" id="player-line-fill"></span></div>
       <div class="now-playing" tabindex="0" aria-label="Abrir reproducción completa">
         <div class="now-playing__art">
           <img id="np-cover" class="cover now-playing__cover" data-cover-size="56" alt="" />
@@ -665,7 +664,7 @@ function applyGlobalAccent(track?: Track) {
   if (!track) {
     window.clearTimeout(flashTimer);
     document.querySelector(".app")?.classList.remove("theme-flash");
-    $<HTMLElement>("#player-line-fill").style.width = "0%";
+    $<HTMLElement>(".player").style.setProperty("--p", "0");
     $<HTMLElement>("#np-wave").style.setProperty("--p", "0");
     for (const name of ["--c1", "--c2", "--c3", "--accent", "--accent-bright", "--text-on-accent", "--hero-accent", "--hero-glow"]) {
       root.style.removeProperty(name);
@@ -1397,7 +1396,7 @@ function renderProgress() {
   }
   setVar(seek, "--fill", percent);
   const progress = String(Math.min(1, Math.max(0, ratio)));
-  $<HTMLElement>("#player-line-fill").style.width = percent;
+  setVar($<HTMLElement>(".player"), "--p", progress);
   if (npViewOpen) {
     setVar($<HTMLElement>("#np-wave"), "--p", progress);
     setText($<HTMLElement>("#np-time-current"), formatTime(player.audio.currentTime));
@@ -2428,7 +2427,7 @@ function bindEvents() {
   seekInput.onpointerup = () => { seeking = false; };
   seekInput.oninput = (event) => {
     const ratio = Number((event.target as HTMLInputElement).value) / 1000;
-    if (ratio < lastSeekRatio - 0.005) $<HTMLElement>("#player-line-fill").style.width = "0%";
+    if (ratio < lastSeekRatio - 0.005) $<HTMLElement>(".player").style.setProperty("--p", "0");
     lastSeekRatio = ratio;
     player.seek(ratio);
   };
