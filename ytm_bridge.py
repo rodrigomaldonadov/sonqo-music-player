@@ -10,6 +10,8 @@ Comandos:
   lyrics <video_id> [cookies_path]  -> JSON {"lyrics": ..., "source": ..., "synced": ...}
   loudness <video_id> [cookies_path] -> JSON {"loudnessLkfs": number|null}
   transition <video_id> [cookies_path] -> JSON {"crossfadeMs": 3000|6000|9000, "transitionAt": number, "startAt": number, "duration": number}
+  resolve_artist <name> [cookies_path] -> JSON {"id": "UC...", "name": "..."}
+  resolve_album <video_id> <title> <artist> [cookies_path] -> JSON {"id": "MPRE...", "name": "..."}
   rate <video_id> <like|dislike|remove> [cookies_path] -> JSON {"ok": true}
   update [force]                    -> JSON {"updated": bool, "version": "..."}
   login <cookies_output_path>       -> (legado) abre Chrome y guarda cookies
@@ -22,6 +24,7 @@ import os
 import subprocess
 import sys
 import time
+import unicodedata
 from statistics import median
 
 
@@ -204,6 +207,67 @@ def _thumb(item):
     thumbs = item.get("thumbnails") or []
     url = thumbs[-1].get("url", "") if thumbs else ""
     return "https:" + url if url.startswith("//") else url
+
+
+def _artist_key(name):
+    normalized = unicodedata.normalize("NFKD", name).casefold()
+    return "".join(char for char in normalized if not unicodedata.combining(char) and char.isalnum())
+
+
+def resolve_artist(name, cookies):
+    """Resuelve un artista sin ID solo si hay una coincidencia exacta inequívoca."""
+    query = name.strip()
+    if not query:
+        raise RuntimeError("Nombre de artista vacío")
+    results = _client(cookies).search(query, filter="artists", limit=10) or []
+    matches = {}
+    for item in results:
+        artist_name = item.get("artist") or item.get("name") or ""
+        browse_id = item.get("browseId")
+        if browse_id and _artist_key(artist_name) == _artist_key(query):
+            matches[browse_id] = artist_name
+    if len(matches) == 1:
+        browse_id, artist_name = next(iter(matches.items()))
+        return {"id": browse_id, "name": artist_name}
+    if len(matches) > 1:
+        raise RuntimeError("Hay varios artistas con ese nombre")
+    raise RuntimeError("No se encontró una coincidencia exacta")
+
+
+def resolve_album(video_id, title, artist, cookies):
+    """Resuelve el álbum desde la canción concreta y evita ediciones ambiguas."""
+    query = title.strip()
+    if not query:
+        raise RuntimeError("Título de canción vacío")
+    client = _client(cookies)
+    results = client.search(f"{query} {artist}".strip(), filter="songs", limit=20) or []
+    exact_video = next((item for item in results if item.get("videoId") == video_id), None)
+    if exact_video:
+        album = exact_video.get("album") or {}
+        album_id = album.get("browseId") or album.get("id") if isinstance(album, dict) else None
+        album_id = album_id or exact_video.get("albumId")
+        if album_id:
+            return {"id": album_id, "name": album.get("name", query) if isinstance(album, dict) else query}
+    title_key = _artist_key(query)
+    artist_key = _artist_key(artist)
+    matches = {}
+    for item in results:
+        if _artist_key(item.get("title") or "") != title_key:
+            continue
+        names = [a.get("name") for a in (item.get("artists") or []) if isinstance(a, dict)]
+        if artist_key and not any(_artist_key(name) == artist_key for name in names):
+            continue
+        album = item.get("album") or {}
+        album_id = album.get("browseId") or album.get("id") if isinstance(album, dict) else None
+        album_id = album_id or item.get("albumId")
+        if album_id:
+            matches[album_id] = album.get("name", query) if isinstance(album, dict) else query
+    if len(matches) == 1:
+        album_id, album_name = next(iter(matches.items()))
+        return {"id": album_id, "name": album_name}
+    if len(matches) > 1:
+        raise RuntimeError("Hay varias ediciones de ese álbum")
+    raise RuntimeError("No se encontró el álbum de esta canción")
 
 
 def artist_page(browse_id, cookies):
@@ -578,6 +642,10 @@ def main():
             result = update_ytdlp(force=bool(args and args[0] == "force"))
         elif command == "artist":
             result = artist_page(args[0], cookies)
+        elif command == "resolve_artist":
+            result = resolve_artist(args[0], cookies)
+        elif command == "resolve_album":
+            result = resolve_album(args[0], args[1], args[2], cookies)
         elif command == "album":
             result = album_page(args[0], cookies)
         elif command == "playlists":

@@ -77,7 +77,7 @@ function bindArtworkFallbacks(root: ParentNode) {
   });
 }
 
-function trackArtists(track?: Track): TrackArtist[] {
+function trackArtists(track?: Track | null): TrackArtist[] {
   if (!track) return [];
   if (track.artists?.length) return track.artists.filter((artist) => artist.name);
   return track.artist ? [{ name: track.artist, id: track.artistId }] : [];
@@ -86,16 +86,93 @@ function trackArtists(track?: Track): TrackArtist[] {
 function artistLinksHtml(track: Track): string {
   return trackArtists(track).map((artist, index) => {
     const separator = index ? ", " : "";
-    return artist.id
-      ? `${separator}<button class="artist-link" data-artist-id="${escapeHtml(artist.id)}">${escapeHtml(artist.name)}</button>`
-      : `${separator}<span>${escapeHtml(artist.name)}</span>`;
+    const target = artist.id
+      ? `data-artist-id="${escapeHtml(artist.id)}"`
+      : `data-artist-name="${escapeHtml(artist.name)}"`;
+    return `${separator}<button class="artist-link" ${target}>${escapeHtml(artist.name)}</button>`;
   }).join("");
 }
 
-function navigableArtists(track?: Track | null): Array<TrackArtist & { id: string }> {
-  return trackArtists(track ?? undefined).filter((artist): artist is TrackArtist & { id: string } =>
-    typeof artist.id === "string" && artist.id.length > 0,
-  );
+const resolvedArtistIds = new Map<string, string>();
+const pendingArtistIds = new Map<string, Promise<string>>();
+
+async function openArtistByName(name: string) {
+  const cached = resolvedArtistIds.get(name);
+  if (cached) {
+    void openArtist(cached);
+    return;
+  }
+  const pending = pendingArtistIds.get(name);
+  if (pending) {
+    try {
+      void openArtist(await pending);
+    } catch (error) {
+      debug("artist:resolve:error", { name, error: String(error) });
+      showToast(`No se pudo identificar a ${name}`, "error");
+    }
+    return;
+  }
+  showToast(`Buscando la página de ${name}…`);
+  const task = api.resolveArtist(name)
+    .then((artist) => {
+      resolvedArtistIds.set(name, artist.id);
+      return artist.id;
+    })
+    .finally(() => pendingArtistIds.delete(name));
+  pendingArtistIds.set(name, task);
+  try {
+    void openArtist(await task);
+  } catch (error) {
+    debug("artist:resolve:error", { name, error: String(error) });
+    showToast(`No se pudo identificar a ${name}`, "error");
+  }
+}
+
+function openArtistEntry(artist: TrackArtist) {
+  if (artist.id) void openArtist(artist.id);
+  else void openArtistByName(artist.name);
+}
+
+const resolvedAlbumIds = new Map<string, string>();
+const pendingAlbumIds = new Map<string, Promise<string>>();
+
+async function openAlbumByTrack(track: Track) {
+  if (track.albumId) {
+    void openAlbum(track.albumId);
+    return;
+  }
+  const title = track.album?.trim() || track.title;
+  const artist = trackArtists(track)[0]?.name ?? track.artist;
+  const key = `${track.id}\u0000${title}\u0000${artist}`;
+  const cached = resolvedAlbumIds.get(key);
+  if (cached) {
+    void openAlbum(cached);
+    return;
+  }
+  const pending = pendingAlbumIds.get(key);
+  if (pending) {
+    try {
+      void openAlbum(await pending);
+    } catch (error) {
+      debug("album:resolve:error", { title, artist, error: String(error) });
+      showToast(`No se pudo identificar el álbum ${title}`, "error");
+    }
+    return;
+  }
+  showToast(`Buscando el álbum ${title}…`);
+  const task = api.resolveAlbum(track.id, title, artist)
+    .then((album) => {
+      resolvedAlbumIds.set(key, album.id);
+      return album.id;
+    })
+    .finally(() => pendingAlbumIds.delete(key));
+  pendingAlbumIds.set(key, task);
+  try {
+    void openAlbum(await task);
+  } catch (error) {
+    debug("album:resolve:error", { title, artist, error: String(error) });
+    showToast(`No se pudo identificar el álbum ${title}`, "error");
+  }
 }
 
 let artistPickerAnchor: HTMLElement | null = null;
@@ -116,11 +193,10 @@ function openArtistPicker(track: Track, anchor: HTMLElement) {
     closeNowPlaying();
     anchor = $<HTMLButtonElement>("#np-artist");
   }
-  const artists = navigableArtists(track);
+  const artists = trackArtists(track);
   if (!artists.length) return;
   if (artists.length === 1) {
-    if (npViewOpen) closeNowPlaying();
-    void openArtist(artists[0].id);
+    openArtistEntry(artists[0]);
     return;
   }
   const menu = $<HTMLElement>("#context-menu");
@@ -139,8 +215,7 @@ function openArtistPicker(track: Track, anchor: HTMLElement) {
     button.onclick = () => {
       const artist = artists[Number(button.dataset.artistChoice)];
       closeArtistPicker();
-      if (npViewOpen) closeNowPlaying();
-      if (artist) void openArtist(artist.id);
+      if (artist) openArtistEntry(artist);
     };
   });
 }
@@ -1008,11 +1083,13 @@ function bindTrackRows(root: ParentNode) {
       row.ondblclick = (event) => {
         if (event.button === 0 && !(event.target as HTMLElement).closest("button")) playIndependent(list[index]);
       };
-      row.querySelectorAll<HTMLButtonElement>("[data-artist-id]").forEach((artistLink) => {
+      row.querySelectorAll<HTMLButtonElement>("[data-artist-id], [data-artist-name]").forEach((artistLink) => {
         artistLink.onclick = (event) => {
           event.stopPropagation();
           const id = artistLink.dataset.artistId;
+          const name = artistLink.dataset.artistName;
           if (id) void openArtist(id);
+          else if (name) void openArtistByName(name);
         };
       });
     });
@@ -1528,11 +1605,9 @@ function renderContent() {
         const group = artistGroups[Number(card.dataset.artist)];
         if (!group) return;
         const browseId = artistIdForGroup(group[0], group[1]);
-        if (browseId) {
-          void openArtist(browseId);
-          return;
-        }
-        debug("play:artist", { artist: group[0], count: group[1].length });
+        if (browseId) void openArtist(browseId);
+        else void openArtistByName(group[0]);
+        return;
         void player.playQueue(group[1], 0);
       };
     });
@@ -1785,12 +1860,18 @@ function renderContent() {
         const group = searchGroups[Number(button.dataset.group)];
         if (!group) return;
         const browseId = searchFilter === "artists" ? artistIdForGroup(group[0], group[1]) : group[1][0]?.albumId;
-        if (browseId) {
-          if (searchFilter === "artists") void openArtist(browseId);
-          else void openAlbum(browseId);
+        if (searchFilter === "artists") {
+          if (browseId) void openArtist(browseId);
+          else void openArtistByName(group[0]);
           return;
         }
-        void player.playQueue(group[1], 0);
+        if (browseId) {
+          void openAlbum(browseId);
+          return;
+        }
+        const track = group[1][0];
+        if (track?.album) void openAlbumByTrack(track);
+        else void player.playQueue(group[1], 0);
       };
     });
     content.querySelectorAll<HTMLButtonElement>("[data-search-pl]").forEach((button) => {
@@ -1892,15 +1973,17 @@ function renderQueue() {
     .join("");
   list.querySelectorAll<HTMLElement>("[data-q]").forEach((row) => {
     row.onclick = (event) => {
-      if ((event.target as HTMLElement).closest("[data-remove], [data-artist-id]")) return;
+      if ((event.target as HTMLElement).closest("[data-remove], [data-artist-id], [data-artist-name]")) return;
       void player.playAt(Number(row.dataset.q));
     };
   });
-  list.querySelectorAll<HTMLButtonElement>("[data-artist-id]").forEach((button) => {
+  list.querySelectorAll<HTMLButtonElement>("[data-artist-id], [data-artist-name]").forEach((button) => {
     button.onclick = (event) => {
       event.stopPropagation();
       const id = button.dataset.artistId;
+      const name = button.dataset.artistName;
       if (id) void openArtist(id);
+      else if (name) void openArtistByName(name);
     };
   });
   list.querySelectorAll<HTMLElement>("[data-remove]").forEach((button) => {
@@ -1951,10 +2034,10 @@ function renderTrackInfo(rebuildQueue: boolean) {
   const artistLink = $<HTMLButtonElement>("#np-artist");
   setText(titleLink, track?.title ?? "Nada en reproducción");
   setText(artistLink, track?.artist ?? "\u00a0");
-  const artists = navigableArtists(track);
-  titleLink.disabled = !track?.albumId;
+  const artists = trackArtists(track);
+  titleLink.disabled = !track;
   artistLink.disabled = !artists.length;
-  titleLink.title = track?.albumId ? `Abrir álbum ${track.album ?? track.title}` : "Álbum no disponible";
+  titleLink.title = track ? `Abrir álbum ${track.album ?? track.title}` : "Álbum no disponible";
   artistLink.title = artists.length > 1 ? "Elegir artista" : artists.length === 1 ? `Abrir página de ${artists[0].name}` : "Artista no disponible";
   setAttr(titleLink, "aria-label", titleLink.title);
   setAttr(artistLink, "aria-label", artistLink.title);
@@ -2378,9 +2461,10 @@ function updateNowPlayingTrack() {
   if (backdrop.getAttribute("src") !== url) backdrop.src = url;
   $<HTMLElement>("#np-view-title").textContent = track.title;
   const npArtist = $<HTMLButtonElement>("#np-view-artist");
+  const artists = trackArtists(track);
   npArtist.textContent = track.artist;
-  npArtist.disabled = !navigableArtists(track).length;
-  npArtist.title = navigableArtists(track).length > 1 ? "Elegir artista" : `Abrir página de ${track.artist}`;
+  npArtist.disabled = !artists.length;
+  npArtist.title = artists.length > 1 ? "Elegir artista" : artists.length === 1 ? `Abrir página de ${artists[0].name}` : "Artista no disponible";
   npArtist.setAttribute("aria-haspopup", "menu");
   npArtist.setAttribute("aria-expanded", "false");
   window.clearTimeout(manualTimer);
@@ -2785,13 +2869,10 @@ function openContextMenu(event: MouseEvent) {
     } });
     items.push({ label: "Añadir a la cola", action: () => { player.addToQueue(current); renderQueue(); } });
     items.push({ label: "Reproducir a continuación", action: () => { player.playNext(current); renderQueue(); } });
-    for (const artist of navigableArtists(current)) {
-      items.push({ label: `Ir a ${artist.name}`, action: () => { if (npViewOpen) closeNowPlaying(); void openArtist(artist.id); } });
+    for (const artist of trackArtists(current)) {
+      items.push({ label: `Ir a ${artist.name}`, action: () => { if (npViewOpen) closeNowPlaying(); openArtistEntry(artist); } });
     }
-    if (current.albumId) {
-      const id = current.albumId;
-      items.push({ label: "Ir al álbum", action: () => { if (npViewOpen) closeNowPlaying(); void openAlbum(id); } });
-    }
+    items.push({ label: "Ir al álbum", action: () => { if (npViewOpen) closeNowPlaying(); openAlbumByTrack(current); } });
     items.push({
       label: likedIds.has(current.id) ? "Quitar de Me gusta" : "Me gusta",
       action: () => void rateCurrent(likedIds.has(current.id) ? "remove" : "like"),
@@ -2855,8 +2936,8 @@ function bindEvents() {
     openNowPlaying(event.currentTarget as HTMLElement);
   });
   $<HTMLButtonElement>("#np-title").onclick = () => {
-    const id = player.current?.albumId;
-    if (id) void openAlbum(id);
+    const track = player.current;
+    if (track) openAlbumByTrack(track);
   };
   $<HTMLButtonElement>("#np-artist").onclick = (event) => {
     const track = player.current;

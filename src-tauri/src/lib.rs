@@ -245,6 +245,20 @@ async fn artist_page(app: AppHandle, browse_id: String) -> Result<serde_json::Va
 }
 
 #[tauri::command]
+async fn resolve_artist(app: AppHandle, name: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || run_bridge(&app, &["resolve_artist", &name]))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn resolve_album(app: AppHandle, video_id: String, title: String, artist: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || run_bridge(&app, &["resolve_album", &video_id, &title, &artist]))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn album_page(app: AppHandle, browse_id: String) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || run_bridge(&app, &["album", &browse_id]))
         .await
@@ -558,6 +572,8 @@ pub fn run() {
             backup_export,
             backup_import,
             artist_page,
+            resolve_artist,
+            resolve_album,
             album_page,
             playlists,
             playlist_tracks,
