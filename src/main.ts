@@ -452,24 +452,26 @@ function carouselHtml(title: string, tracks: Track[], key: string): string {
         <h2 class="home-carousel__title">${escapeHtml(title)}</h2>
         <button class="home-carousel__all" data-expand="${key}">Ver todos</button>
       </div>
-      <div class="home-carousel__viewport">
+      <div class="home-carousel__body">
         <button class="home-carousel__arrow home-carousel__arrow--left" data-scroll="-1" aria-label="Anterior">${icon("ChevronLeft", 20)}</button>
-        <div class="home-carousel__track">
-          ${tracks
-            .map(
-              (track, index) => `
-            <button class="home-carousel-card" data-track="${key}:${index}" aria-label="Reproducir ${escapeHtml(track.title)}">
-              <span class="home-carousel-card__art">
-                <img ${coverAttrs(track, 180, "home-carousel-card__img")} alt="" loading="lazy" decoding="async" />
-                ${likeBadge(track.id)}
-                ${addBadge(key, index)}
-                <span class="home-carousel-card__play">${icon("Play", 18)}</span>
-              </span>
-              <span class="home-carousel-card__title">${escapeHtml(track.title)}</span>
-              <span class="home-carousel-card__artist">${escapeHtml(track.artist)}</span>
-            </button>`,
-            )
-            .join("")}
+        <div class="home-carousel__viewport">
+          <div class="home-carousel__track">
+            ${tracks
+              .map(
+                (track, index) => `
+              <button class="home-carousel-card" data-track="${key}:${index}" aria-label="Reproducir ${escapeHtml(track.title)}">
+                <span class="home-carousel-card__art">
+                  <img ${coverAttrs(track, 180, "home-carousel-card__img")} alt="" loading="lazy" decoding="async" />
+                  ${likeBadge(track.id)}
+                  ${addBadge(key, index)}
+                  <span class="home-carousel-card__play">${icon("Play", 18)}</span>
+                </span>
+                <span class="home-carousel-card__title">${escapeHtml(track.title)}</span>
+                <span class="home-carousel-card__artist">${escapeHtml(track.artist)}</span>
+              </button>`,
+              )
+              .join("")}
+          </div>
         </div>
         <button class="home-carousel__arrow home-carousel__arrow--right" data-scroll="1" aria-label="Siguiente">${icon("ChevronRight", 20)}</button>
       </div>
@@ -935,6 +937,15 @@ function renderContent() {
       const viewport = carousel.querySelector<HTMLElement>(".home-carousel__viewport");
       const vp = viewport;
       if (!vp) return;
+      const leftArrow = carousel.querySelector<HTMLButtonElement>(".home-carousel__arrow--left");
+      const rightArrow = carousel.querySelector<HTMLButtonElement>(".home-carousel__arrow--right");
+      const updateArrows = () => {
+        if (leftArrow) leftArrow.disabled = vp.scrollLeft <= 1;
+        if (rightArrow) rightArrow.disabled = vp.scrollLeft + vp.clientWidth >= vp.scrollWidth - 1;
+      };
+      vp.addEventListener("scroll", updateArrows, { passive: true });
+      window.addEventListener("resize", updateArrows, { passive: true });
+      updateArrows();
       let dragging = false;
       let startX = 0;
       let startScroll = 0;

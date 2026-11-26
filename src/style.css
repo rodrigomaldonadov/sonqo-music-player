@@ -613,6 +613,7 @@ kbd {
 .home-carousel__title { font-size: 20px; font-weight: 700; margin: 0; }
 .home-carousel__all { color: var(--accent); font-size: 12px; font-weight: 600; }
 .home-carousel__all:hover { text-decoration: underline; }
+.home-carousel__body { position: relative; }
 .home-carousel__viewport { position: relative; overflow-x: auto; scroll-snap-type: x mandatory; scrollbar-width: none; cursor: grab; user-select: none; touch-action: pan-y; }
 .home-carousel__viewport::-webkit-scrollbar { display: none; }
 .home-carousel__viewport--dragging { cursor: grabbing; scroll-snap-type: none; }
@@ -704,6 +705,8 @@ kbd {
 .home-carousel__arrow:focus-visible { opacity: 1; }
 .home-carousel__arrow--left { left: 0; }
 .home-carousel__arrow--right { right: 0; }
+.home-carousel__arrow:disabled { opacity: 0; pointer-events: none; }
+.home-carousel--expanded .home-carousel__arrow { display: none; }
 
 /* ---------- Inicio: mosaico ---------- */
 .home-mosaic { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; margin-bottom: 36px; }
