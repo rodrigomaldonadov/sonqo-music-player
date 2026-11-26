@@ -1938,7 +1938,10 @@ function renderTrackInfo(rebuildQueue: boolean) {
   const track = player.current;
   const cover = $<HTMLImageElement>("#np-cover");
   const wanted = track ? getCoverUrl(track, 56) : "";
-  if (cover.getAttribute("src") !== wanted) cover.src = wanted;
+  if (cover.getAttribute("src") !== wanted) {
+    cover.parentElement?.classList.remove("cover--fallback");
+    cover.src = wanted;
+  }
   setAttr(cover, "data-cover-id", track?.id ?? "");
   cover.classList.toggle("cover--letterbox", Boolean(track && isCoverLetterboxed(wanted)));
   const likedBadge = $<HTMLElement>("#np-liked");
@@ -3380,6 +3383,7 @@ async function start() {
     if (!(image instanceof HTMLImageElement) || !image.classList.contains("cover")) return;
     image.classList.remove("cover-loading");
     if (event.type === "error") image.parentElement?.classList.add("cover--fallback");
+    else image.parentElement?.classList.remove("cover--fallback");
   };
   document.addEventListener("load", onCoverSettled, true);
   document.addEventListener("error", onCoverSettled, true);
