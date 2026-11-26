@@ -129,6 +129,11 @@ export class Player {
     this.emit();
   }
 
+  setCrossfade(milliseconds: number) {
+    this.crossfadeMs = Math.max(0, Math.min(9000, milliseconds));
+    this.emit();
+  }
+
   private maybeTransition() {
     if (!this.crossfadeMs || this.loading || this.transitionArmed) return;
     const duration = this.audio.duration;

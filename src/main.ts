@@ -270,6 +270,103 @@ function clearAb() {
   showToast("Puntos A-B eliminados", "info");
 }
 
+type DjTrack = { loopIn?: number; loopOut?: number; loopEnabled?: boolean; cues?: Array<number | null> };
+const DJ_STORAGE_KEY = "ytm.dj";
+let djTracks: Record<string, DjTrack> = {};
+try {
+  djTracks = JSON.parse(localStorage.getItem(DJ_STORAGE_KEY) ?? "{}") as Record<string, DjTrack>;
+} catch {
+  djTracks = {};
+}
+
+function currentDjTrack(): DjTrack {
+  const id = player.current?.id;
+  if (!id) return {};
+  const track = djTracks[id] ?? {};
+  if (!track.cues) track.cues = [null, null, null, null];
+  djTracks[id] = track;
+  return track;
+}
+
+function saveDjTracks() {
+  localStorage.setItem(DJ_STORAGE_KEY, JSON.stringify(djTracks));
+}
+
+function renderDj() {
+  const track = currentDjTrack();
+  const hasTrack = Boolean(player.current);
+  setText($<HTMLElement>("#dj-track-name"), player.current?.title ?? "Sin canción");
+  setText($<HTMLElement>("#dj-loop-in"), track.loopIn == null ? "—" : formatTime(track.loopIn));
+  setText($<HTMLElement>("#dj-loop-out"), track.loopOut == null ? "—" : formatTime(track.loopOut));
+  const loopButton = $<HTMLButtonElement>("#dj-loop-toggle");
+  loopButton.textContent = track.loopEnabled ? "Desactivar loop" : "Activar loop";
+  loopButton.classList.toggle("active", Boolean(track.loopEnabled));
+  loopButton.disabled = track.loopIn == null || track.loopOut == null || track.loopOut <= track.loopIn;
+  $<HTMLButtonElement>("#dj-loop-clear").disabled = track.loopIn == null && track.loopOut == null;
+  for (let i = 0; i < 4; i += 1) {
+    const button = $<HTMLButtonElement>(`#dj-cue-${i}`);
+    const value = track.cues?.[i];
+    setText(button, `Cue ${i + 1}\n${value == null ? "—" : formatTime(value)}`);
+    button.classList.toggle("is-set", value != null);
+    button.disabled = !hasTrack;
+  }
+  const rate = $<HTMLSelectElement>("#dj-rate");
+  const crossfade = $<HTMLSelectElement>("#dj-crossfade");
+  rate.value = String(player.playbackRateValue);
+  crossfade.value = String(player.crossfade);
+}
+
+function setLoopPoint(point: "in" | "out") {
+  const track = player.current;
+  if (!track) return;
+  const memory = currentDjTrack();
+  if (point === "in") memory.loopIn = player.audio.currentTime;
+  else memory.loopOut = player.audio.currentTime;
+  if (memory.loopIn != null && memory.loopOut != null && memory.loopOut <= memory.loopIn) memory.loopEnabled = false;
+  saveDjTracks();
+  renderDj();
+  showToast(`${point === "in" ? "Entrada" : "Salida"} del loop fijada`, "success");
+}
+
+function toggleLoop() {
+  const memory = currentDjTrack();
+  if (memory.loopIn == null || memory.loopOut == null || memory.loopOut <= memory.loopIn) return;
+  memory.loopEnabled = !memory.loopEnabled;
+  saveDjTracks();
+  renderDj();
+  showToast(memory.loopEnabled ? "Loop activado" : "Loop desactivado", "success");
+}
+
+function clearLoop() {
+  const memory = currentDjTrack();
+  memory.loopIn = undefined;
+  memory.loopOut = undefined;
+  memory.loopEnabled = false;
+  saveDjTracks();
+  renderDj();
+  showToast("Loop eliminado", "info");
+}
+
+function useCue(index: number, clear = false) {
+  const track = player.current;
+  if (!track) return;
+  const memory = currentDjTrack();
+  const cues = memory.cues ?? [null, null, null, null];
+  if (clear) {
+    cues[index] = null;
+    showToast(`Cue ${index + 1} eliminado`, "info");
+  } else if (cues[index] == null) {
+    cues[index] = player.audio.currentTime;
+    showToast(`Cue ${index + 1} fijado en ${formatTime(cues[index]!)}`, "success");
+  } else {
+    const duration = player.audio.duration;
+    if (Number.isFinite(duration) && duration > 0) player.seek(cues[index]! / duration);
+  }
+  memory.cues = cues;
+  saveDjTracks();
+  renderDj();
+}
+
 app.innerHTML = `
   <div class="app">
     <header class="titlebar" data-tauri-drag-region>
@@ -480,6 +577,7 @@ app.innerHTML = `
       <label class="progress-style" for="backup-path">Respaldo (archivo .json)</label>
       <input id="backup-path" class="progress-style" type="text" placeholder="C:\\Users\\tu-usuario\\yt-music-backup.json" />
       <div class="modal__actions">
+        <button class="btn-secondary" id="btn-dj">Modo DJ</button>
         <button class="btn-secondary" id="btn-stats">Resumen de escucha</button>
         <button class="btn-secondary" id="btn-export">Exportar datos</button>
         <button class="btn-secondary" id="btn-import">Importar datos</button>
@@ -494,6 +592,45 @@ app.innerHTML = `
         <button class="icon-btn" id="stats-close">${icon("X", 15)}</button>
       </div>
       <div id="stats-body"></div>
+    </div>
+  </div>
+
+  <div class="modal hidden" id="dj-modal" role="dialog" aria-modal="true" aria-labelledby="dj-title">
+    <div class="modal__box">
+      <div class="modal__head">
+        <h2 id="dj-title">Modo DJ</h2>
+        <button class="icon-btn" id="dj-close">${icon("X", 15)}</button>
+      </div>
+      <p class="modal__text">Canción: <strong id="dj-track-name">Sin canción</strong></p>
+      <div class="dj-grid">
+        <section class="dj-section">
+          <h3>Loop</h3>
+          <div class="dj-loop-values"><span>Entrada <b id="dj-loop-in">—</b></span><span>Salida <b id="dj-loop-out">—</b></span></div>
+          <div class="modal__actions modal__actions--top"><button class="btn-secondary" id="dj-loop-in-set">Marcar entrada</button><button class="btn-secondary" id="dj-loop-out-set">Marcar salida</button></div>
+          <div class="modal__actions modal__actions--top"><button class="btn-secondary" id="dj-loop-toggle">Activar loop</button><button class="btn-secondary" id="dj-loop-clear">Eliminar</button></div>
+        </section>
+        <section class="dj-section">
+          <h3>Hot cues</h3>
+          <div class="dj-cues">
+            <button class="btn-secondary" id="dj-cue-0">Cue 1<br>—</button>
+            <button class="btn-secondary" id="dj-cue-1">Cue 2<br>—</button>
+            <button class="btn-secondary" id="dj-cue-2">Cue 3<br>—</button>
+            <button class="btn-secondary" id="dj-cue-3">Cue 4<br>—</button>
+          </div>
+          <p class="modal__text">Clic fija o salta. Alt + clic elimina.</p>
+        </section>
+        <section class="dj-section">
+          <h3>Tempo</h3>
+          <select class="progress-style" id="dj-rate">
+            <option value="0.75">0.75x</option><option value="1">1x</option><option value="1.25">1.25x</option><option value="1.5">1.5x</option><option value="1.75">1.75x</option><option value="2">2x</option>
+          </select>
+        </section>
+        <section class="dj-section">
+          <h3>Crossfade</h3>
+          <select class="progress-style" id="dj-crossfade"><option value="0">Desactivado</option><option value="3000">3 s</option><option value="6000">6 s</option><option value="9000">9 s</option></select>
+        </section>
+      </div>
+      <p class="modal__text">El ecualizador real requiere procesamiento de audio y no está disponible con el stream actual.</p>
     </div>
   </div>
 
@@ -1490,6 +1627,11 @@ function renderProgress() {
     ? player.audio.currentTime / player.audio.duration
     : 0;
   const percent = `${Math.min(100, Math.max(0, ratio * 100))}%`;
+  const track = player.current;
+  const loop = track ? djTracks[track.id] : undefined;
+  if (loop?.loopEnabled && loop.loopIn != null && loop.loopOut != null && loop.loopOut > loop.loopIn && Number.isFinite(player.audio.duration) && player.audio.currentTime >= loop.loopOut) {
+    player.seek(loop.loopIn / player.audio.duration);
+  }
   const seek = $<HTMLInputElement>("#seek");
   if (!seeking) {
     const value = String(ratio * 1000);
@@ -2693,6 +2835,27 @@ async function start() {
   $<HTMLButtonElement>("#ab-swap").onclick = swapAb;
   $<HTMLButtonElement>("#ab-clear").onclick = clearAb;
   renderAbStatus();
+  $<HTMLButtonElement>("#btn-dj").onclick = () => {
+    renderDj();
+    openModal("#dj-modal", $<HTMLButtonElement>("#btn-dj"));
+  };
+  $<HTMLButtonElement>("#dj-close").onclick = closeTopModal;
+  $<HTMLButtonElement>("#dj-loop-in-set").onclick = () => setLoopPoint("in");
+  $<HTMLButtonElement>("#dj-loop-out-set").onclick = () => setLoopPoint("out");
+  $<HTMLButtonElement>("#dj-loop-toggle").onclick = toggleLoop;
+  $<HTMLButtonElement>("#dj-loop-clear").onclick = clearLoop;
+  for (let i = 0; i < 4; i += 1) {
+    $<HTMLButtonElement>(`#dj-cue-${i}`).onclick = (event) => useCue(i, event.altKey);
+  }
+  $<HTMLSelectElement>("#dj-rate").onchange = (event) => {
+    player.setRate(Number((event.target as HTMLSelectElement).value));
+    $<HTMLSelectElement>("#playback-rate").value = String(player.playbackRateValue);
+    renderDj();
+  };
+  $<HTMLSelectElement>("#dj-crossfade").onchange = (event) => {
+    player.setCrossfade(Number((event.target as HTMLSelectElement).value));
+    renderDj();
+  };
   $<HTMLButtonElement>("#btn-stats").onclick = () => {
     renderStats();
     openModal("#stats-modal", $<HTMLElement>("#btn-stats"));
