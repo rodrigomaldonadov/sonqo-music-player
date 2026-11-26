@@ -328,31 +328,33 @@ app.innerHTML = `
     <button class="np-view__close" id="np-back" aria-label="Cerrar pantalla de reproducción">${icon("ChevronDown", 20)}</button>
     <div class="np-view__layout">
       <div class="np-view__left">
-        <div class="np-view__cover"><img id="np-view-cover" alt="" /></div>
-        <div class="np-view__meta">
-          <span class="np-view__greeting">Reproduciendo ahora</span>
-          <h1 class="np-view__title" id="np-view-title"></h1>
-          <button class="np-view__artist" id="np-view-artist" type="button" aria-label="Ir al artista"></button>
-        </div>
-        <div class="np-view__wave-wrap">
-          <div class="wave-strip np-view__wave" id="np-wave" aria-hidden="true">
-            <canvas class="wave-strip__canvas" id="np-wave-canvas"></canvas>
-            <span class="wave-strip__layer wave-strip__layer--base"></span>
-            <span class="wave-strip__layer wave-strip__layer--fill"></span>
+        <div class="np-view__block">
+          <div class="np-view__cover"><img id="np-view-cover" alt="" /></div>
+          <div class="np-view__meta">
+            <span class="np-view__greeting">Reproduciendo ahora</span>
+            <h1 class="np-view__title" id="np-view-title"></h1>
+            <button class="np-view__artist" id="np-view-artist" type="button" aria-label="Ir al artista"></button>
           </div>
-          <span class="np-wave-tip" id="np-wave-tip" hidden></span>
-          <input type="range" class="np-wave-input" id="np-seek" min="0" max="1000" value="0" step="1" aria-label="Progreso de reproducción" aria-valuetext="0:00 de 0:00" />
-        </div>
-        <div class="np-view__times"><span id="np-time-current">0:00</span><span id="np-time-total">0:00</span></div>
-        <div class="np-view__controls">
-          <button class="np-ctrl" data-np-action="shuffle" aria-label="Aleatorio">${icon("Shuffle", 16)}</button>
-          <button class="np-ctrl" data-np-action="prev" aria-label="Anterior">${icon("SkipBack", 18)}</button>
-          <button class="np-play" data-np-action="play" aria-label="Reproducir">${icon("Play", 20)}</button>
-          <button class="np-ctrl" data-np-action="next" aria-label="Siguiente">${icon("SkipForward", 18)}</button>
-          <button class="np-ctrl" data-np-action="repeat" aria-label="Repetir">${icon("Repeat", 16)}</button>
-          <button class="np-ctrl" data-np-action="like" aria-label="Me gusta">${icon("Heart", 16)}</button>
-          <div class="np-view__volume"><span>${icon("Volume2", 16)}</span><input type="range" id="np-volume" min="0" max="1" step="0.01" aria-label="Volumen" /></div>
-          <button class="np-ctrl" data-np-action="queue" aria-label="Cola de reproducción">${icon("ListMusic", 16)}</button>
+          <div class="np-view__wave-wrap">
+            <div class="wave-strip np-view__wave" id="np-wave" aria-hidden="true">
+              <canvas class="wave-strip__canvas" id="np-wave-canvas"></canvas>
+              <span class="wave-strip__layer wave-strip__layer--base"></span>
+              <span class="wave-strip__layer wave-strip__layer--fill"></span>
+            </div>
+            <span class="np-wave-tip" id="np-wave-tip" hidden></span>
+            <input type="range" class="np-wave-input" id="np-seek" min="0" max="1000" value="0" step="1" aria-label="Progreso de reproducción" aria-valuetext="0:00 de 0:00" />
+            <div class="np-view__times"><span id="np-time-current">0:00</span><span id="np-time-total">0:00</span></div>
+          </div>
+          <div class="np-view__controls">
+            <button class="np-ctrl" data-np-action="shuffle" aria-label="Aleatorio">${icon("Shuffle", 16)}</button>
+            <button class="np-ctrl" data-np-action="prev" aria-label="Anterior">${icon("SkipBack", 18)}</button>
+            <button class="np-play" data-np-action="play" aria-label="Reproducir">${icon("Play", 20)}</button>
+            <button class="np-ctrl" data-np-action="next" aria-label="Siguiente">${icon("SkipForward", 18)}</button>
+            <button class="np-ctrl" data-np-action="repeat" aria-label="Repetir">${icon("Repeat", 16)}</button>
+            <button class="np-ctrl" data-np-action="like" aria-label="Me gusta">${icon("Heart", 16)}</button>
+            <div class="np-view__volume"><span>${icon("Volume2", 16)}</span><input type="range" id="np-volume" min="0" max="1" step="0.01" aria-label="Volumen" /></div>
+            <button class="np-ctrl" data-np-action="queue" aria-label="Cola de reproducción">${icon("ListMusic", 16)}</button>
+          </div>
         </div>
       </div>
       <div class="np-view__detail"><div class="np-view__lyrics" id="np-lyrics"></div></div>
@@ -1720,6 +1722,7 @@ function openNowPlaying(opener?: HTMLElement) {
   }
   npOpener = opener ?? document.activeElement as HTMLElement;
   npViewOpen = true;
+  document.body.classList.add("np-open");
   $<HTMLElement>("#np-view").classList.remove("hidden");
   $<HTMLElement>(".shell").inert = true;
   $<HTMLElement>(".player").inert = true;
@@ -1746,6 +1749,7 @@ function closeNowPlaying() {
   if (!npViewOpen) return;
   npViewOpen = false;
   npTabbed = false;
+  document.body.classList.remove("np-open");
   const view = $<HTMLElement>("#np-view");
   for (const animation of view.getAnimations()) animation.cancel();
   const finish = () => {
@@ -1851,7 +1855,7 @@ function lyricsHtml(): string {
 }
 
 function npLyricsFades(): string {
-  return `<div class="np-lyrics-fade np-lyrics-fade--top"></div><div class="np-lyrics-fade np-lyrics-fade--bottom"></div>`;
+  return "";
 }
 
 function npLyricsMessage(): string {
