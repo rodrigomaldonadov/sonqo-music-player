@@ -134,6 +134,27 @@ export class Player {
     this.emit();
   }
 
+  setRepeat(mode: "off" | "all" | "one") {
+    this.repeat = mode;
+    this.emit();
+  }
+
+  stop() {
+    this.playSeq += 1;
+    this.audio.pause();
+    const outgoing = this.outgoing;
+    if (outgoing) {
+      this.fadeIds.set(outgoing, (this.fadeIds.get(outgoing) ?? 0) + 1);
+      outgoing.pause();
+    }
+    this.outgoing = null;
+    this.fadeIds.set(this.audio, (this.fadeIds.get(this.audio) ?? 0) + 1);
+    this.audio.volume = this.targetVolume();
+    this.transitionArmed = false;
+    this.loading = false;
+    this.emit();
+  }
+
   private maybeTransition() {
     if (!this.crossfadeMs || this.loading || this.transitionArmed) return;
     const duration = this.audio.duration;
@@ -166,6 +187,22 @@ export class Player {
   async playQueue(tracks: Track[], index = 0) {
     this.queue = tracks;
     await this.playAt(index);
+  }
+
+  async playSession(tracks: Track[]) {
+    if (!tracks.length) return;
+    const keepIndex = this.audio.src ? tracks.findIndex((track) => track.id === this.current?.id) : -1;
+    this.queue = tracks;
+    if (keepIndex >= 0) {
+      this.index = keepIndex;
+      this.transitionArmed = false;
+      this.persist();
+      this.emit();
+      if (this.audio.paused) await this.audio.play();
+      this.prefetchNext();
+      return;
+    }
+    await this.playQueue(tracks, 0);
   }
 
   private resolve(id: string, force = false): Promise<string> {
@@ -380,6 +417,7 @@ export class Player {
       this.prefetchNext();
     } catch (err) {
       previous?.pause();
+      if (seq !== this.playSeq) return;
       this.audio.volume = this.targetVolume();
       this.error = err instanceof Error ? err.message : String(err);
     } finally {

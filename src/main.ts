@@ -114,6 +114,9 @@ let searchGroups: Array<[string, Track[]]> = [];
 let searchPlaylists: Playlist[] = [];
 let suggestTimer = 0;
 let suggestIndex = -1;
+let djSessionActive = false;
+let djSessionBusy = false;
+let djSessionPrevious: { crossfade: number; repeat: "off" | "all" | "one" } | null = null;
 const RECENT_QUERIES_KEY = "ytm.recentQueries";
 
 function recentQueries(): string[] {
@@ -367,6 +370,102 @@ function useCue(index: number, clear = false) {
   renderDj();
 }
 
+function djSeedTracks(): Track[] {
+  const seen = new Set<string>();
+  return [...liked, ...recent, ...results, ...player.tracks, ...player.recentTracks]
+    .filter((track) => {
+      if (!track.id || seen.has(track.id) || dislikedIds.has(track.id)) return false;
+      seen.add(track.id);
+      return true;
+    })
+    .slice(0, 50);
+}
+
+function shuffleTracks(tracks: Track[]): Track[] {
+  const shuffled = [...tracks];
+  for (let index = shuffled.length - 1; index > 0; index -= 1) {
+    const target = Math.floor(Math.random() * (index + 1));
+    [shuffled[index], shuffled[target]] = [shuffled[target], shuffled[index]];
+  }
+  return shuffled;
+}
+
+function renderDjSession() {
+  const button = $<HTMLButtonElement>("#btn-dj-start");
+  const state = djSessionBusy ? "busy" : djSessionActive ? "active" : "idle";
+  const status = $<HTMLElement>("#dj-session-status");
+  setText(status, djSessionBusy
+    ? "Preparando la mezcla automática…"
+    : djSessionActive
+      ? "Mezcla automática activa con cola continua."
+      : "Inicia la mezcla automática desde el botón DJ de la barra lateral.");
+  if (button.dataset.sessionState === state) return;
+  button.dataset.sessionState = state;
+  button.disabled = djSessionBusy;
+  button.classList.toggle("active", djSessionActive);
+  setAttr(button, "aria-pressed", String(djSessionActive));
+  setAttr(button, "aria-busy", String(djSessionBusy));
+  const label = djSessionBusy ? "Preparando DJ…" : djSessionActive ? "Detener DJ" : "Iniciar DJ";
+  const accessibleLabel = djSessionBusy ? "Preparando DJ" : djSessionActive ? "Detener la mezcla automática" : "Iniciar una mezcla automática";
+  setText($("#dj-start-label"), label);
+  setAttr(button, "aria-label", accessibleLabel);
+  button.title = accessibleLabel;
+  const iconBox = button.querySelector<HTMLElement>(".sidebar__dj-icon");
+  if (iconBox) iconBox.innerHTML = djSessionBusy
+    ? '<span class="spinner spinner--button"></span>'
+    : icon(djSessionActive ? "Pause" : "Blend", 17);
+}
+
+function stopDjSession(notify = true) {
+  if (!djSessionActive && !djSessionBusy) return;
+  djSessionActive = false;
+  djSessionBusy = false;
+  player.stop();
+  const previous = djSessionPrevious;
+  djSessionPrevious = null;
+  if (previous) {
+    player.setCrossfade(previous.crossfade);
+    player.setRepeat(previous.repeat);
+  }
+  renderDjSession();
+  if (notify) showToast("DJ detenido", "info");
+}
+
+async function startDjSession() {
+  if (djSessionBusy) return;
+  if (djSessionActive) {
+    stopDjSession();
+    return;
+  }
+  const seeds = djSeedTracks();
+  if (!seeds.length) {
+    showToast("Busca una canción para iniciar DJ", "info");
+    searchInput.focus();
+    return;
+  }
+  djSessionBusy = true;
+  djSessionActive = true;
+  djSessionPrevious = { crossfade: player.crossfade, repeat: player.repeatMode };
+  player.setCrossfade(Math.max(3000, player.crossfade));
+  player.setRepeat("all");
+  lastSuggestionId = "";
+  renderDjSession();
+  debug("dj:start", { tracks: seeds.length, crossfade: player.crossfade });
+  try {
+    await player.playSession(shuffleTracks(seeds));
+    if (!player.isPlaying) throw new Error(player.lastError ?? "No se pudo iniciar la reproducción");
+    renderQueue();
+    void ensureSuggestions(player.current!);
+    showToast(`DJ iniciado · mezcla de ${player.crossfade / 1000} s`, "success");
+  } catch (error) {
+    stopDjSession(false);
+    showToast(`No se pudo iniciar DJ: ${error instanceof Error ? error.message : String(error)}`, "error");
+  } finally {
+    djSessionBusy = false;
+    renderDjSession();
+  }
+}
+
 app.innerHTML = `
   <div class="app">
     <header class="titlebar" data-tauri-drag-region>
@@ -402,6 +501,10 @@ app.innerHTML = `
             <span>${icon("ListMusic", 16)}</span> Biblioteca
           </button>
         </nav>
+        <button class="sidebar__dj" id="btn-dj-start" aria-pressed="false" title="Iniciar una mezcla automática">
+          <span class="sidebar__dj-icon">${icon("Blend", 17)}</span>
+          <span id="dj-start-label">Iniciar DJ</span>
+        </button>
         <div class="sidebar__section-label">TU CUENTA</div>
         <button class="sidebar__account" id="cookies-btn">
           <span class="account-icon">${icon("UserRound", 15)}</span>
@@ -577,7 +680,7 @@ app.innerHTML = `
       <label class="progress-style" for="backup-path">Respaldo (archivo .json)</label>
       <input id="backup-path" class="progress-style" type="text" placeholder="C:\\Users\\tu-usuario\\yt-music-backup.json" />
       <div class="modal__actions">
-        <button class="btn-secondary" id="btn-dj">Modo DJ</button>
+        <button class="btn-secondary" id="btn-dj">Controles DJ</button>
         <button class="btn-secondary" id="btn-stats">Resumen de escucha</button>
         <button class="btn-secondary" id="btn-export">Exportar datos</button>
         <button class="btn-secondary" id="btn-import">Importar datos</button>
@@ -598,10 +701,11 @@ app.innerHTML = `
   <div class="modal hidden" id="dj-modal" role="dialog" aria-modal="true" aria-labelledby="dj-title">
     <div class="modal__box">
       <div class="modal__head">
-        <h2 id="dj-title">Modo DJ</h2>
+        <h2 id="dj-title">Controles DJ</h2>
         <button class="icon-btn" id="dj-close">${icon("X", 15)}</button>
       </div>
       <p class="modal__text">Canción: <strong id="dj-track-name">Sin canción</strong></p>
+      <p class="modal__text" id="dj-session-status" role="status" aria-live="polite">Inicia la mezcla automática desde el botón DJ de la barra lateral.</p>
       <div class="dj-grid">
         <section class="dj-section">
           <h3>Loop</h3>
@@ -1620,6 +1724,7 @@ function renderToggleStates() {
     sleep > 0 ? String(Math.ceil(sleep / 60_000)) : "",
   );
   set("#btn-pin", pinned || miniPinned, "Siempre arriba");
+  renderDjSession();
 }
 
 function renderProgress() {
@@ -2585,6 +2690,7 @@ function bindEvents() {
     player.prev();
   };
   $<HTMLButtonElement>("#btn-shuffle").onclick = () => player.toggleShuffle();
+  $<HTMLButtonElement>("#btn-dj-start").onclick = () => void startDjSession();
   $<HTMLButtonElement>("#btn-mix").onclick = () => player.cycleCrossfade();
   $<HTMLButtonElement>("#btn-repeat").onclick = () => player.cycleRepeat();
   $<HTMLButtonElement>("#btn-retry").onclick = () => {
@@ -2837,6 +2943,7 @@ async function start() {
   renderAbStatus();
   $<HTMLButtonElement>("#btn-dj").onclick = () => {
     renderDj();
+    renderDjSession();
     openModal("#dj-modal", $<HTMLButtonElement>("#btn-dj"));
   };
   $<HTMLButtonElement>("#dj-close").onclick = closeTopModal;
