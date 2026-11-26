@@ -21,6 +21,7 @@ import array
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -122,6 +123,30 @@ def search(query, cookies):
     return _tracks(_client(cookies).search(query, filter="songs", limit=20))
 
 
+def _friendly_stream_error(line):
+    text = re.sub(r"https?://\S+", "<url>", line.strip())
+    text = re.sub(r"^ERROR:\s*\[youtube\]\s*\S+:\s*", "", text)
+    normalized = text.casefold()
+    if (
+        "video unavailable" in normalized
+        or "this video is not available" in normalized
+        or "el vídeo no está disponible" in normalized
+        or "este vídeo no está disponible" in normalized
+    ):
+        return "El vídeo no está disponible en YouTube."
+    if "sign in to confirm" in normalized:
+        return "YouTube requiere iniciar sesión para reproducir este vídeo."
+    if "private video" in normalized:
+        return "Este vídeo es privado."
+    if "members-only" in normalized or "members only" in normalized:
+        return "Este vídeo es exclusivo para miembros."
+    if "age-restricted" in normalized or "age restricted" in normalized:
+        return "Este vídeo tiene restricción de edad."
+    if "requested format is not available" in normalized:
+        return "YouTube no ofrece un formato de audio reproducible."
+    return text[:240]
+
+
 def _resolve_stream(video_id, cookies, selector):
     cmd = [sys.executable, "-m", "yt_dlp"]
     if cookies:
@@ -132,8 +157,19 @@ def _resolve_stream(video_id, cookies, selector):
         "https://www.youtube.com/watch?v=" + video_id,
     ]
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
-    proc = subprocess.run(cmd, capture_output=True, text=True, creationflags=flags)
-    return next((line for line in proc.stdout.splitlines() if line.startswith("http")), "")
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, creationflags=flags, timeout=45)
+    except subprocess.TimeoutExpired:
+        return "", "yt-dlp agotó el tiempo de espera"
+    url = next((line for line in proc.stdout.splitlines() if line.startswith("http")), "")
+    if url:
+        return url, ""
+    error_line = next((line for line in proc.stderr.splitlines() if line.startswith("ERROR:")), "")
+    if error_line:
+        return "", _friendly_stream_error(error_line)
+    if proc.returncode:
+        return "", f"yt-dlp terminó con código {proc.returncode}"
+    return "", "yt-dlp no devolvió una URL"
 
 
 UPDATE_MARKER = os.path.join(os.path.expanduser("~"), ".ytmusicme", "ytdlp-check")
@@ -177,15 +213,34 @@ def update_ytdlp(force=False):
         return {"updated": False, "version": _version(), "error": str(exc)[:300]}
 
 
+UNAVAILABLE_REASONS = (
+    "El vídeo no está disponible",
+    "Este vídeo es privado",
+    "Este vídeo es exclusivo para miembros",
+    "Este vídeo tiene restricción de edad",
+)
+
+
+def _source_unavailable(errors):
+    return any(reason in error for error in errors for reason in UNAVAILABLE_REASONS)
+
+
 def _stream_once(video_id, cookies):
     errors = []
     for use_cookies in [False, True] if cookies else [False]:
         for selector in ["bestaudio[ext=m4a]/bestaudio", "bestaudio", "best[acodec!=none]/best", "best"]:
-            url = _resolve_stream(video_id, cookies if use_cookies else None, selector)
+            url, reason = _resolve_stream(video_id, cookies if use_cookies else None, selector)
             if url:
                 return url, errors
-            errors.append(f"cookies={use_cookies}, formato={selector}")
+            errors.append(reason or "YouTube no devolvió una URL de audio")
+            if any(marker in reason for marker in UNAVAILABLE_REASONS):
+                break
     return None, errors
+
+
+def _stream_error(errors):
+    details = list(dict.fromkeys(errors))[-2:]
+    return RuntimeError("No se pudo resolver el audio. " + " ".join(details))
 
 
 def stream(video_id, cookies):
@@ -194,13 +249,15 @@ def stream(video_id, cookies):
     url, errors = _stream_once(video_id, cookies)
     if url:
         return {"url": url}
+    if _source_unavailable(errors):
+        raise _stream_error(errors)
     # YouTube cambia el formato con frecuencia: actualizamos una vez por sesión
     # y repetimos la resolución antes de rendirnos.
     update_ytdlp(force=True)
     url, errors = _stream_once(video_id, cookies)
     if url:
         return {"url": url}
-    raise RuntimeError("No se pudo resolver el audio.Intentos: " + ", ".join(errors[-2:]))
+    raise _stream_error(errors)
 
 
 def _thumb(item):
