@@ -1,0 +1,27 @@
+# Dependencias y build
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+
+# Tauri / Rust
+src-tauri/target/
+src-tauri/gen/
+src-tauri/.cargo/
+
+# Copias y registros
+src_backup/
+*.log
+debug.log
+
+# Entornos y archivos locales
+.env
+.env.*
+!.env.example
+*.local
+.DS_Store
+Thumbs.db
+
+# Editores
+.vscode/
+.idea/

@@ -1,0 +1,2453 @@
+import {
+  Blend,
+  Captions,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  createElement,
+  Heart,
+  History,
+  House,
+  Keyboard,
+  Library,
+  ListMusic,
+  Minimize2,
+  Minus,
+  Music2,
+  Pause,
+  Pin,
+  Play,
+  Plus,
+  Repeat,
+  RotateCcw,
+  Search,
+  Shuffle,
+  SkipBack,
+  SkipForward,
+  Square,
+  ThumbsDown,
+  ThumbsUp,
+  Timer,
+  UserRound,
+  Volume2,
+  X,
+} from "lucide";
+import { getCurrentWindow, PhysicalSize } from "@tauri-apps/api/window";
+import { HSStaticMethods } from "preline";
+import { emit, listen } from "@tauri-apps/api/event";
+import { api } from "./api";
+import { getPalette, getCoverUrl, isCoverLetterboxed } from "./covers";
+import { Player } from "./player";
+import { drawWave } from "./waveform";
+import type { DetailPage, PersistedState, Playlist, Track, View } from "./types";
+import "./style.css";
+
+const app = document.querySelector<HTMLDivElement>("#app")!;
+const player = new Player();
+
+function debug(event: string, detail: Record<string, unknown> = {}) {
+  void emit("debug", { event, detail, t: Date.now() });
+}
+
+function coverAttrs(track: Track, size: number, extraClass = ""): string {
+  const url = getCoverUrl(track, size);
+  return `class="cover${isCoverLetterboxed(url) ? " cover--letterbox" : ""}${extraClass ? ` ${extraClass}` : ""}" src="${escapeHtml(url)}" data-cover-id="${escapeHtml(track.id)}" data-cover-size="${size}"`;
+}
+
+function addBadge(key: string, index: number): string {
+  return `<span class="cover-add" data-add="${key}:${index}" role="button" tabindex="0" aria-label="Añadir a la cola">${icon("Plus", 12)}</span>`;
+}
+
+function likeBadge(trackId: string): string {
+  return `<span class="cover-like" data-like-id="${escapeHtml(trackId)}" aria-label="Me gusta">${icon("Heart", 12)}</span>`;
+}
+
+function refreshLikeBadges() {
+  document.querySelectorAll<HTMLElement>("[data-like-id]").forEach((badge) => {
+    badge.classList.toggle("cover-like--on", likedIds.has(badge.dataset.likeId ?? ""));
+  });
+  const npLike = document.querySelector<HTMLElement>("#np-view [data-np-action='like']");
+  npLike?.classList.toggle("active", likedIds.has(player.current?.id ?? ""));
+}
+
+function refreshCovers() {
+  const all = [...liked, ...recent, ...results, ...player.tracks];
+  document.querySelectorAll<HTMLImageElement>("img[data-cover-id]").forEach((image) => {
+    const track = all.find((item) => item.id === image.dataset.coverId);
+    if (!track) return;
+    const size = Number(image.dataset.coverSize) || 56;
+    const url = getCoverUrl(track, size);
+    if (image.src !== url) image.src = url;
+    image.classList.toggle("cover--letterbox", isCoverLetterboxed(url));
+  });
+}
+
+let view: View = "home";
+let results: Track[] = [];
+let playlists: Playlist[] = [];
+let recent: Track[] = [];
+let liked: Track[] = [];
+let lyricLines: { time: number; text: string }[] = [];
+let lyricsSynced = false;
+let lyricsError = false;
+let lyricsLoading = false;
+let lyricOffsets: { top: number; height: number }[] = [];
+let lyricRange: [number, number] = [-1, -1];
+let currentLyricY = 0;
+let manualOffset = 0;
+let manualUntil = 0;
+let manualTimer = 0;
+const lyricsCache = new Map<string, { lines: typeof lyricLines; synced: boolean }>();
+let lyricsOpen = false;
+let lastLyricId = "";
+let loginBusy = false;
+let likedIds = new Set<string>();
+let dislikedIds = new Set<string>();
+let compact = false;
+let miniPinned = false;
+type SearchFilter = "songs" | "albums" | "artists" | "playlists";
+let searchFilter: SearchFilter = "songs";
+let favoritesOnly = false;
+let searchGroups: Array<[string, Track[]]> = [];
+let searchPlaylists: Playlist[] = [];
+let suggestTimer = 0;
+let npViewOpen = false;
+let npTabbed = false;
+let npOpener: HTMLElement | null = null;
+let npDragging = false;
+let lastDragSeek = 0;
+let npAnim: Animation | null = null;
+let lastNpTrackId = "";
+let waveResizeTimer = 0;
+let detailPage: DetailPage | null = null;
+let detailFrom: View = "home";
+let lastStatsTime = 0;
+
+const iconNodes: Record<string, unknown> = {
+  Blend, Captions, ChevronDown, ChevronLeft, ChevronRight, Heart, History, House, Keyboard, Library, ListMusic, Minimize2, Minus, Music2, Pause, Pin, Play, Plus,
+  Repeat, RotateCcw, Search, Shuffle, SkipBack, SkipForward, Square,
+  ThumbsDown, ThumbsUp, Timer, UserRound, Volume2, X,
+};
+
+function icon(name: string, size = 16): string {
+  const node = iconNodes[name];
+  if (!node) return "";
+  return (createElement(node as never, { width: size, height: size }) as SVGElement).outerHTML;
+}
+
+const escapeHtml = (value: string) =>
+  value.replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;" })[c]!,
+  );
+
+const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+const formatTime = (seconds: number) => {
+  if (!Number.isFinite(seconds)) return "0:00";
+  const m = Math.floor(seconds / 60);
+  const s = Math.floor(seconds % 60);
+  return `${m}:${s.toString().padStart(2, "0")}`;
+};
+
+app.innerHTML = `
+  <div class="app">
+    <header class="titlebar" data-tauri-drag-region>
+      <div class="titlebar__brand" data-tauri-drag-region>
+        <span class="brand-dot"></span>
+        <span>yt music player</span>
+      </div>
+      <div class="titlebar__actions">
+        <button class="win-btn" id="btn-mini" title="Mini reproductor">${icon("Minimize2", 14)}</button>
+        <button class="win-btn" id="win-min" title="Minimizar">${icon("Minus", 14)}</button>
+        <button class="win-btn" id="win-max" title="Maximizar">${icon("Square", 13)}</button>
+        <button class="win-btn win-btn--close" id="win-close" title="Cerrar">${icon("X", 15)}</button>
+      </div>
+    </header>
+
+    <div class="shell">
+      <aside class="sidebar">
+        <div class="search-wrap">
+          <div class="search">
+            <span class="search__icon">${icon("Search", 16)}</span>
+            <input id="search-input" type="text" placeholder="Buscar música" autocomplete="off" />
+          </div>
+          <div class="search-suggestions" id="search-suggestions" hidden></div>
+        </div>
+        <nav class="nav">
+          <button class="nav__item active" data-view="home">
+            <span>${icon("House", 16)}</span> Inicio
+          </button>
+          <button class="nav__item" data-view="search">
+            <span>${icon("Search", 16)}</span> Buscar
+          </button>
+          <button class="nav__item" data-view="library">
+            <span>${icon("ListMusic", 16)}</span> Biblioteca
+          </button>
+        </nav>
+        <div class="sidebar__section-label">TU CUENTA</div>
+        <button class="sidebar__account" id="cookies-btn">
+          <span class="account-icon">${icon("UserRound", 15)}</span>
+          <span id="account-label">Sin iniciar sesión</span>
+        </button>
+        <button class="sidebar__account" id="shortcuts-btn">
+          <span class="account-icon">${icon("Keyboard", 15)}</span>
+          <span>Atajos de teclado</span>
+        </button>
+        <div class="sidebar__hint">
+          Pulsa <kbd>Espacio</kbd> para play/pause. Las teclas multimedia también funcionan.
+        </div>
+      </aside>
+
+      <main class="content" id="content"></main>
+
+      <aside class="queue-panel hidden" id="queue-panel">
+        <div class="queue-panel__head">
+          <strong>Cola de reproducción</strong>
+          <button class="icon-btn" id="queue-close">${icon("X", 15)}</button>
+        </div>
+        <div class="queue-panel__list" id="queue-list"></div>
+      </aside>
+
+      <aside class="lyrics-panel hidden" id="lyrics-panel">
+        <div class="queue-panel__head">
+          <strong>Letra</strong>
+          <button class="icon-btn" id="lyrics-close">${icon("X", 15)}</button>
+        </div>
+        <div class="lyrics-panel__body" id="lyrics-body">
+          <p class="lyrics-empty">La letra aparecerá aquí cuando esté disponible.</p>
+        </div>
+      </aside>
+    </div>
+
+    <footer class="player">
+      <div class="wave-strip" id="player-line" aria-hidden="true">
+        <canvas class="wave-strip__canvas" id="player-wave-canvas"></canvas>
+        <span class="wave-strip__layer wave-strip__layer--base"></span>
+        <span class="wave-strip__layer wave-strip__layer--fill"></span>
+      </div>
+      <div class="now-playing" tabindex="0" aria-label="Abrir reproducción completa">
+        <div class="now-playing__art">
+          <img id="np-cover" class="cover now-playing__cover" data-cover-size="56" alt="" />
+          <span class="cover-like" id="np-liked" data-like-id="" aria-label="Me gusta">${icon("Heart", 12)}</span>
+          <div class="eq" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+        </div>
+        <div class="now-playing__text">
+          <div class="now-playing__title" id="np-title">Nada en reproducción</div>
+          <div class="now-playing__artist" id="np-artist">&nbsp;</div>
+        </div>
+        <div class="now-playing__actions">
+          <button class="icon-btn small" id="btn-dislike" title="No me gusta">${icon("ThumbsDown", 15)}</button>
+          <button class="icon-btn small" id="btn-like" title="Me gusta">${icon("ThumbsUp", 15)}</button>
+        </div>
+      </div>
+      <div class="transport">
+        <div class="transport__buttons">
+          <button class="icon-btn" id="btn-shuffle" title="Aleatorio">${icon("Shuffle", 15)}</button>
+          <button class="icon-btn" id="btn-mix" title="Mezcla: 3 s">${icon("Blend", 16)}</button>
+          <button class="icon-btn" id="btn-prev" title="Anterior">${icon("SkipBack", 16)}</button>
+          <button class="play-btn" id="btn-play" title="Reproducir">${icon("Play", 15)}</button>
+          <button class="icon-btn" id="btn-next" title="Siguiente">${icon("SkipForward", 16)}</button>
+          <button class="icon-btn" id="btn-repeat" title="Repetir">${icon("Repeat", 15)}</button>
+          <button class="icon-btn hidden" id="btn-retry" title="Reintentar">${icon("RotateCcw", 15)}</button>
+        </div>
+        <div class="progress">
+          <span class="progress__time" id="time-current">0:00</span>
+          <input type="range" id="seek" min="0" max="1000" value="0" />
+          <span class="seek-preview" id="seek-preview" hidden></span>
+          <span class="progress__time" id="time-total">0:00</span>
+        </div>
+        <div class="error" id="player-error"></div>
+      </div>
+      <div class="volume">
+        <div class="volume__tools">
+          <button class="icon-btn" id="btn-lyrics" title="Letra">${icon("Captions", 16)}</button>
+          <button class="icon-btn" id="btn-queue" title="Cola">${icon("ListMusic", 16)}</button>
+          <button class="icon-btn" id="btn-sleep" title="Temporizador de sueño">${icon("Timer", 16)}</button>
+          <span class="sleep-label" id="sleep-label"></span>
+          <button class="icon-btn" id="btn-pin" title="Siempre arriba">${icon("Pin", 16)}</button>
+        </div>
+        <div class="volume__slider">
+          <span class="volume__icon">${icon("Volume2", 16)}</span>
+          <input type="range" id="volume" min="0" max="1" step="0.01" />
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+  <div class="accent-wave" id="accent-wave" aria-hidden="true"></div>
+  <div class="context-menu" id="context-menu" role="menu" hidden></div>
+
+  <section class="np-view hidden" id="np-view" role="dialog" aria-modal="true" tabindex="-1" aria-label="Reproduciendo ahora">
+    <div class="np-view__backdrop" aria-hidden="true"><img id="np-view-backdrop" alt="" /></div>
+    <div class="np-view__scrim" aria-hidden="true"></div>
+    <button class="np-view__close" id="np-back" aria-label="Cerrar pantalla de reproducción">${icon("ChevronDown", 20)}</button>
+    <div class="np-view__layout">
+      <div class="np-view__left">
+        <div class="np-view__cover"><img id="np-view-cover" alt="" /></div>
+        <div class="np-view__meta">
+          <span class="np-view__greeting">Reproduciendo ahora</span>
+          <h1 class="np-view__title" id="np-view-title"></h1>
+          <p class="np-view__artist" id="np-view-artist"></p>
+        </div>
+        <div class="np-view__wave-wrap">
+          <div class="wave-strip np-view__wave" id="np-wave" aria-hidden="true">
+            <canvas class="wave-strip__canvas" id="np-wave-canvas"></canvas>
+            <span class="wave-strip__layer wave-strip__layer--base"></span>
+            <span class="wave-strip__layer wave-strip__layer--fill"></span>
+          </div>
+          <span class="np-wave-tip" id="np-wave-tip" hidden></span>
+          <input type="range" class="np-wave-input" id="np-seek" min="0" max="1000" value="0" step="1" aria-label="Progreso de reproducción" aria-valuetext="0:00 de 0:00" />
+        </div>
+        <div class="np-view__times"><span id="np-time-current">0:00</span><span id="np-time-total">0:00</span></div>
+        <div class="np-view__controls">
+          <button class="np-ctrl" data-np-action="shuffle" aria-label="Aleatorio">${icon("Shuffle", 16)}</button>
+          <button class="np-ctrl" data-np-action="prev" aria-label="Anterior">${icon("SkipBack", 18)}</button>
+          <button class="np-play" data-np-action="play" aria-label="Reproducir">${icon("Play", 20)}</button>
+          <button class="np-ctrl" data-np-action="next" aria-label="Siguiente">${icon("SkipForward", 18)}</button>
+          <button class="np-ctrl" data-np-action="repeat" aria-label="Repetir">${icon("Repeat", 16)}</button>
+          <button class="np-ctrl" data-np-action="like" aria-label="Me gusta">${icon("Heart", 16)}</button>
+          <div class="np-view__volume"><span>${icon("Volume2", 16)}</span><input type="range" id="np-volume" min="0" max="1" step="0.01" aria-label="Volumen" /></div>
+          <button class="np-ctrl" data-np-action="queue" aria-label="Cola de reproducción">${icon("ListMusic", 16)}</button>
+        </div>
+      </div>
+      <div class="np-view__detail"><div class="np-view__lyrics" id="np-lyrics"></div></div>
+    </div>
+  </section>
+
+  <div class="modal hidden" id="shortcuts-modal" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title">
+    <div class="modal__box">
+      <div class="modal__head">
+        <strong id="shortcuts-title">Atajos de teclado</strong>
+        <button class="icon-btn" id="shortcuts-close">${icon("X", 15)}</button>
+      </div>
+      <div class="shortcuts-grid">
+        <span>Espacio</span><span>Reproducir / pausar</span>
+        <span>Flecha izquierda</span><span>Retroceder 5 s</span>
+        <span>Flecha derecha</span><span>Avanzar 5 s</span>
+        <span>Teclas multimedia</span><span>Play/pause, anterior y siguiente</span>
+        <span>Esc</span><span>Cerrar ventanas emergentes</span>
+      </div>
+      <label class="progress-style" for="playback-rate">Velocidad de reproducción</label>
+      <select class="progress-style" id="playback-rate">
+        <option value="0.75">0.75x</option>
+        <option value="1">1x</option>
+        <option value="1.25">1.25x</option>
+        <option value="1.5">1.5x</option>
+        <option value="1.75">1.75x</option>
+        <option value="2">2x</option>
+      </select>
+      <label class="progress-style" for="backup-path">Respaldo (archivo .json)</label>
+      <input id="backup-path" class="progress-style" type="text" placeholder="C:\Users\tu-usuario\yt-music-backup.json" />
+      <div class="modal__actions">
+        <button class="btn-secondary" id="btn-stats">Resumen de escucha</button>
+        <button class="btn-secondary" id="btn-export">Exportar datos</button>
+        <button class="btn-secondary" id="btn-import">Importar datos</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal hidden" id="stats-modal" role="dialog" aria-modal="true" aria-labelledby="stats-title">
+    <div class="modal__box">
+      <div class="modal__head">
+        <strong id="stats-title">Resumen de escucha</strong>
+        <button class="icon-btn" id="stats-close">${icon("X", 15)}</button>
+      </div>
+      <div id="stats-body"></div>
+    </div>
+  </div>
+
+  <div class="modal hidden" id="cookies-modal" role="dialog" aria-modal="true" aria-labelledby="cookies-title">
+    <div class="modal__box">
+      <div class="modal__head">
+        <strong id="cookies-title">Iniciar sesión</strong>
+        <button class="icon-btn" id="cookies-close">${icon("X", 15)}</button>
+      </div>
+      <p class="modal__text">
+        Inicia sesión con tu cuenta de Google en una ventana integrada en la app (sin abrir
+        otro navegador). Cuando veas YouTube Music con tu usuario, pulsa «Ya inicié sesión»
+        y guardaremos la sesión. También puedes pegar la ruta de un <code>cookies.txt</code> propio.
+      </p>
+      <div class="modal__actions modal__actions--top">
+        <button class="btn-primary" id="btn-login">Abrir ventana de inicio de sesión</button>
+      </div>
+      <div class="login-status hidden" id="login-status">
+        <span>Inicia sesión en la ventana abierta y vuelve aquí.</span>
+        <button class="btn-secondary" id="btn-login-done">Ya inicié sesión</button>
+      </div>
+      <input id="cookies-path" type="text" placeholder="O pega aquí la ruta de cookies.txt" />
+      <div class="modal__actions">
+        <button class="btn-danger" id="cookies-clear">Desconectar cuenta</button>
+        <button class="btn-secondary" id="cookies-save">Guardar ruta</button>
+      </div>
+    </div>
+  </div>
+`;
+
+app.querySelectorAll<HTMLButtonElement>("button").forEach((button) => {
+  const label = button.getAttribute("aria-label") || button.title;
+  if (label) button.setAttribute("aria-label", label);
+});
+
+const $ = <T extends HTMLElement>(selector: string) => app.querySelector<T>(selector)!;
+const content = $<HTMLDivElement>("#content");
+const searchInput = $<HTMLInputElement>("#search-input");
+const queuePanel = $<HTMLElement>("#queue-panel");
+
+function carouselHtml(title: string, tracks: Track[], key: string): string {
+  if (!tracks.length) return "";
+  return `
+    <section class="home-carousel" data-carousel="${key}">
+      <div class="home-carousel__head">
+        <h2 class="home-carousel__title">${escapeHtml(title)}</h2>
+        <button class="home-carousel__all" data-expand="${key}">Ver todos</button>
+      </div>
+      <div class="home-carousel__viewport">
+        <button class="home-carousel__arrow home-carousel__arrow--left" data-scroll="-1" aria-label="Anterior">${icon("ChevronLeft", 20)}</button>
+        <div class="home-carousel__track">
+          ${tracks
+            .map(
+              (track, index) => `
+            <button class="home-carousel-card" data-track="${key}:${index}" aria-label="Reproducir ${escapeHtml(track.title)}">
+              <span class="home-carousel-card__art">
+                <img ${coverAttrs(track, 180, "home-carousel-card__img")} alt="" loading="lazy" decoding="async" />
+                ${likeBadge(track.id)}
+                ${addBadge(key, index)}
+                <span class="home-carousel-card__play">${icon("Play", 18)}</span>
+              </span>
+              <span class="home-carousel-card__title">${escapeHtml(track.title)}</span>
+              <span class="home-carousel-card__artist">${escapeHtml(track.artist)}</span>
+            </button>`,
+            )
+            .join("")}
+        </div>
+        <button class="home-carousel__arrow home-carousel__arrow--right" data-scroll="1" aria-label="Siguiente">${icon("ChevronRight", 20)}</button>
+      </div>
+    </section>`;
+}
+
+function topArtists(): [string, Track[]][] {
+  const groups = new Map<string, Track[]>();
+  for (const track of liked) {
+    const artist = track.artist || "Desconocido";
+    const list = groups.get(artist) ?? [];
+    list.push(track);
+    groups.set(artist, list);
+  }
+  return [...groups.entries()]
+    .sort((a, b) => b[1].length - a[1].length)
+    .slice(0, 8);
+}
+
+function artistsHtml(): string {
+  if (!liked.length) return "";
+  const artists = topArtists();
+  return `
+    <section class="home-artists">
+      <div class="home-carousel__head">
+        <h2 class="home-carousel__title">Tus artistas</h2>
+      </div>
+      <div class="home-artists__grid">
+        ${artists
+          .map(
+            ([artist, tracks], index) => `
+          <button class="home-artist-card" data-artist="${index}" aria-label="Reproducir canciones de ${escapeHtml(artist)}">
+            <img ${coverAttrs(tracks[0], 120)} alt="" loading="lazy" decoding="async" />
+            <span class="home-artist-card__name">${escapeHtml(artist)}</span>
+            <span class="home-artist-card__meta">${tracks.length} ${tracks.length === 1 ? "canción" : "canciones"}</span>
+          </button>`,
+          )
+          .join("")}
+      </div>
+    </section>`;
+}
+
+function mosaicCard(title: string, tracks: Track[], key: string, iconName: string): string {
+  const covers = tracks
+    .slice(0, 4)
+    .map(
+      (track, index) => `
+      <span class="home-mosaic-card__cover" style="--shift:${index * 14 - 21}px;--rot:${index * 3 - 4}deg">
+        <img ${coverAttrs(track, 108, "home-mosaic-card__img")} alt="" loading="lazy" decoding="async" />
+      </span>`,
+    )
+    .join("");
+  return `
+    <button class="home-mosaic-card ${covers ? "" : "home-mosaic-card--empty"}" data-jump="${key}" aria-label="Ver ${escapeHtml(title)}">
+      <span class="home-mosaic-card__collage">${covers}</span>
+      ${covers ? "" : `<span class="home-mosaic-card__icon">${icon(iconName, 32)}</span>`}
+      <span class="home-mosaic-card__body">
+        <span class="home-mosaic-card__title">${escapeHtml(title)}</span>
+        <span class="home-mosaic-card__meta">${tracks.length} canciones</span>
+      </span>
+    </button>`;
+}
+
+function bindTrackRows(root: ParentNode) {
+  const sections = root.querySelectorAll<HTMLElement>("[data-list]");
+  const targets: { root: ParentNode; list: Track[] }[] = sections.length
+    ? Array.from(sections).map((section) => ({
+        root: section,
+        list:
+          section.dataset.list === "liked"
+            ? liked
+            : section.dataset.list === "recent"
+              ? recent
+              : results,
+      }))
+    : [{ root, list: results }];
+
+  for (const { root: scope, list } of targets) {
+    scope.querySelectorAll<HTMLElement>(".track-row").forEach((row) => {
+      const index = Number(row.dataset.index);
+      const button = row.querySelector<HTMLButtonElement>("[data-play]");
+      if (button) button.onclick = () => {
+        debug("play:queue", { list: (scope as HTMLElement).dataset.list ?? "results", index, id: list[index]?.id ?? null });
+        void player.playQueue(list, index);
+      };
+      row.ondblclick = (event) => {
+        if (!(event.target as HTMLElement).closest("button")) void player.playQueue(list, index);
+      };
+    });
+    const playAll = scope.querySelector<HTMLButtonElement>("[data-playall]");
+    if (playAll) playAll.onclick = () => void player.playQueue(list, 0);
+  }
+}
+
+function bindAddButtons() {
+  document.querySelectorAll<HTMLElement>("[data-add]").forEach((button) => {
+    button.onclick = (event) => {
+      event.stopPropagation();
+      const [key, indexText] = (button.dataset.add ?? "").split(":");
+      const index = Number(indexText);
+      const list = key === "liked" ? liked : key === "recent" ? recent : results;
+      const track = list[index];
+      if (!track) return;
+      player.addToQueue(track);
+      showToast("Añadido a la cola", "success");
+    };
+  });
+}
+
+function initPreline() {
+  try {
+    HSStaticMethods.autoInit();
+  } catch {
+    // Los componentes de Preline son opcionales; la UI sigue funcionando sin ellos.
+  }
+}
+
+function applyColors(target: HTMLElement, url: string, global = false) {
+  void getPalette(url).then((palette) => {
+    target.style.setProperty("--hero-accent", palette.c1);
+    target.style.setProperty("--hero-glow", `color-mix(in srgb, ${palette.c1} 22%, transparent)`);
+    if (global) {
+      target.style.setProperty("--c1", palette.c1);
+      target.style.setProperty("--c2", palette.c2);
+      target.style.setProperty("--c3", palette.c3);
+      target.style.setProperty("--accent", palette.accent);
+      target.style.setProperty("--accent-bright", palette.bright);
+      target.style.setProperty("--text-on-accent", palette.text);
+    }
+  });
+}
+
+let lastSuggestionId = "";
+async function ensureSuggestions(track: Track) {
+  if (!player.needsSuggestions() || lastSuggestionId === track.id) return;
+  lastSuggestionId = track.id;
+  try {
+    const tracks = await api.suggestions(track.id);
+    if (player.current?.id === track.id) player.appendSuggestions(tracks);
+    debug("suggestions:ok", { id: track.id, count: tracks.length });
+  } catch (err) {
+    debug("suggestions:error", { id: track.id, error: String(err) });
+  }
+}
+
+function applyHeroColor() {
+  const hero = content.querySelector<HTMLElement>("#home-hero");
+  const cover = hero?.querySelector<HTMLImageElement>("#home-hero-cover");
+  if (hero && cover) applyColors(hero, cover.src);
+}
+
+let lastPointer: { x: number; y: number; at: number } | null = null;
+
+function accentOrigin(): { x: number; y: number } {
+  const cover = document.querySelector<HTMLElement>("#np-cover");
+  if (lastPointer && Date.now() - lastPointer.at < 2000) {
+    return { x: lastPointer.x, y: lastPointer.y };
+  }
+  if (!cover) return { x: window.innerWidth / 2, y: window.innerHeight / 2 };
+  const rect = cover.getBoundingClientRect();
+  return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+}
+
+function accentWave(c1: string, origin: { x: number; y: number }) {
+  const wave = document.querySelector<HTMLElement>("#accent-wave");
+  if (!wave) return;
+  wave.style.setProperty("--wave-x", `${origin.x}px`);
+  wave.style.setProperty("--wave-y", `${origin.y}px`);
+  wave.style.setProperty("--wave-color", `color-mix(in srgb, ${c1} 30%, transparent)`);
+  wave.classList.remove("accent-wave--active");
+  void wave.offsetWidth;
+  wave.classList.add("accent-wave--active");
+}
+
+let flashTimer = 0;
+function applyGlobalAccent(track?: Track) {
+  const root = document.documentElement;
+  if (!track) {
+    window.clearTimeout(flashTimer);
+    document.querySelector(".app")?.classList.remove("theme-flash");
+    $<HTMLElement>("#player-line").style.setProperty("--p", "0");
+    $<HTMLElement>("#np-wave").style.setProperty("--p", "0");
+    for (const name of ["--c1", "--c2", "--c3", "--accent", "--accent-bright", "--text-on-accent", "--hero-accent", "--hero-glow"]) {
+      root.style.removeProperty(name);
+    }
+    return;
+  }
+  void getPalette(getCoverUrl(track, 56)).then((palette) => {
+    accentWave(palette.c1, accentOrigin());
+    const app = document.querySelector<HTMLElement>(".app");
+    if (app) {
+      window.clearTimeout(flashTimer);
+      app.classList.remove("theme-flash");
+      void app.offsetWidth;
+      app.classList.add("theme-flash");
+      flashTimer = window.setTimeout(() => app.classList.remove("theme-flash"), 700);
+    }
+    root.style.setProperty("--c1", palette.c1);
+    root.style.setProperty("--c2", palette.c2);
+    root.style.setProperty("--c3", palette.c3);
+    root.style.setProperty("--accent", palette.accent);
+    root.style.setProperty("--accent-bright", palette.bright);
+    root.style.setProperty("--text-on-accent", palette.text);
+    root.style.setProperty("--hero-accent", palette.c1);
+    root.style.setProperty("--hero-glow", `color-mix(in srgb, ${palette.c1} 22%, transparent)`);
+  });
+}
+
+/** Solo una portada visible y aún no cargada muestra el esqueleto de carga. */
+const shimmerObserver = new IntersectionObserver(
+  (entries) => {
+    for (const entry of entries) {
+      const image = entry.target as HTMLImageElement;
+      if (entry.isIntersecting && !image.complete) image.classList.add("cover-loading");
+      else image.classList.remove("cover-loading");
+    }
+  },
+  { rootMargin: "120px" },
+);
+function bindShimmers() {
+  shimmerObserver.disconnect();
+  content.querySelectorAll<HTMLImageElement>("img.cover").forEach((image) => {
+    if (!image.complete) shimmerObserver.observe(image);
+  });
+}
+
+function localSuggestions(query: string): Track[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [];
+  const seen = new Set<string>();
+  const out: Track[] = [];
+  for (const track of [...recent, ...liked, ...player.tracks]) {
+    if (seen.has(track.id)) continue;
+    const haystack = `${track.title} ${track.artist} ${track.album ?? ""}`.toLowerCase();
+    if (!haystack.includes(q)) continue;
+    seen.add(track.id);
+    out.push(track);
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+
+function renderSuggestions() {
+  const box = $<HTMLElement>("#search-suggestions");
+  const query = searchInput.value.trim();
+  const items = localSuggestions(query);
+  if (!items.length || view === "search") {
+    box.hidden = true;
+    box.innerHTML = "";
+    return;
+  }
+  box.innerHTML = items
+    .map(
+      (track, index) => `<button class="search-suggestion" data-suggest="${index}">
+        <span>${escapeHtml(track.title)}</span><small>${escapeHtml(track.artist)}</small>
+      </button>`,
+    )
+    .join("");
+  box.hidden = false;
+  box.querySelectorAll<HTMLButtonElement>("[data-suggest]").forEach((button) => {
+    button.onclick = () => {
+      const track = items[Number(button.dataset.suggest)];
+      searchInput.value = track.title;
+      box.hidden = true;
+      void doSearch();
+    };
+  });
+}
+
+function groupTracks(tracks: Track[], by: "album" | "artist"): Array<[string, Track[]]> {
+  const map = new Map<string, Track[]>();
+  for (const track of tracks) {
+    const key = by === "album" ? track.album || "Sin álbum" : track.artist;
+    if (!map.has(key)) map.set(key, []);
+    map.get(key)!.push(track);
+  }
+  return [...map.entries()].sort((a, b) => b[1].length - a[1].length);
+}
+
+async function openArtist(browseId: string) {
+  showSkeleton("hero");
+  try {
+    detailFrom = view;
+    detailPage = (await api.artistPage(browseId)) as DetailPage;
+    debug("artist:ok", { id: browseId, popular: detailPage.kind === "artist" ? detailPage.popular.length : 0 });
+    view = "detail";
+    updateNav();
+    renderContent();
+  } catch (err) {
+    debug("artist:error", { id: browseId, error: String(err) });
+    showError(String(err));
+  }
+}
+
+async function openAlbum(browseId: string) {
+  showSkeleton("rows", 6);
+  try {
+    detailFrom = view;
+    detailPage = (await api.albumPage(browseId)) as DetailPage;
+    debug("album:ok", { id: browseId, tracks: detailPage.kind === "album" ? detailPage.tracks.length : 0 });
+    view = "detail";
+    updateNav();
+    renderContent();
+  } catch (err) {
+    debug("album:error", { id: browseId, error: String(err) });
+    showError(String(err));
+  }
+}
+
+/** Skeletons estáticos: mismas formas que el contenido real, sin animación infinita. */
+function skeletonHtml(kind: "hero" | "rows" | "grid", count = 6): string {
+  if (kind === "hero") {
+    return `<div class="skeleton-list"><div class="skeleton-hero"></div><div class="skeleton-grid">${Array.from({ length: 4 }).map(() => `<div class="skeleton-card"></div>`).join("")}</div></div>`;
+  }
+  if (kind === "grid") {
+    return `<div class="skeleton-grid">${Array.from({ length: count }).map(() => `<div class="skeleton-card"></div>`).join("")}</div>`;
+  }
+  return `<div class="skeleton-list">${Array.from({ length: count })
+    .map(() => `<div class="skeleton-row"><span class="skeleton-art"></span><span class="skeleton-lines"><i></i><i></i></span></div>`)
+    .join("")}</div>`;
+}
+
+function showSkeleton(kind: "hero" | "rows" | "grid", count = 6) {
+  content.innerHTML = skeletonHtml(kind, count);
+}
+
+function searchToolbarHtml(): string {
+  const filters: Array<[SearchFilter, string]> = [
+    ["songs", "Canciones"],
+    ["albums", "Álbumes"],
+    ["artists", "Artistas"],
+    ["playlists", "Playlists"],
+  ];
+  return `<div class="search-filters">
+    ${filters.map(([key, label]) => `<button data-filter="${key}" class="${searchFilter === key ? "active" : ""}">${label}</button>`).join("")}
+    <button id="favorites-only" class="${favoritesOnly ? "active" : ""}">Solo favoritas</button>
+  </div>`;
+}
+
+function renderContent() {
+  content.classList.toggle("home-view", view === "home");
+  if (view === "home") {
+    const hour = new Date().getHours();
+    const greeting = hour < 12 ? "Buenos días" : hour < 20 ? "Buenas tardes" : "Buenas noches";
+    const last = recent[0] ?? player.current ?? null;
+    const lastList = recent.length ? recent : player.current ? [player.current] : [];
+    const hasProgress = Boolean(
+      last &&
+        player.current?.id === last.id &&
+        Number.isFinite(player.audio.duration) &&
+        player.audio.currentTime > 0,
+    );
+    const progressPercent = hasProgress
+      ? Math.min(100, Math.round((player.audio.currentTime / player.audio.duration) * 100))
+      : 0;
+    content.innerHTML = `
+      <section class="home-hero" id="home-hero">
+        ${last
+          ? `
+            <img ${coverAttrs(last, 300, "home-hero-bg")} alt="" aria-hidden="true" loading="lazy" decoding="async" />
+            <div class="home-hero-overlay"></div>
+            <img ${coverAttrs(last, 220, "home-hero-cover")} id="home-hero-cover" alt="" loading="lazy" decoding="async" />
+            <div class="home-hero-info">
+              <span class="home-hero-greeting">${greeting}</span>
+              <h1 class="home-hero-title">${escapeHtml(last.title)}</h1>
+              <p class="home-hero-artist">${escapeHtml(last.artist)}</p>
+              ${hasProgress ? `<div class="home-hero-progress"><div class="home-hero-progress-fill" style="width:${progressPercent}%"></div></div>` : ""}
+              <div class="home-hero-actions">
+                <button class="home-hero-play" id="home-hero-play" aria-label="Reproducir ${escapeHtml(last.title)}">${icon("Play", 16)} Reproducir</button>
+                <button class="home-hero-like" id="home-hero-like" aria-label="Me gusta">${icon("Heart", 20)}</button>
+              </div>
+            </div>`
+          : `
+            <div class="home-hero-empty">
+              <span class="home-hero-greeting">${greeting}</span>
+              <h1 class="home-hero-title">Tu música</h1>
+              <p class="home-hero-empty-hint">Busca una canción para empezar.</p>
+            </div>`}
+      </section>
+
+      <div class="home-mosaic">
+        ${mosaicCard("Tus favoritos", liked, "liked", "Heart")}
+        ${mosaicCard("Recientes", recent, "recent", "History")}
+      </div>
+
+      ${carouselHtml("Tus favoritos", liked, "liked")}
+      ${carouselHtml("Escuchado recientemente", recent, "recent")}
+      ${artistsHtml()}
+      ${!liked.length && !recent.length ? `
+        <div class="empty empty--inline">
+          <div class="empty__mark">${icon("Music2", 40)}</div>
+          <h1>Empieza a escuchar</h1>
+          <p>Busca una canción o inicia sesión para ver tus «Me gusta».</p>
+        </div>` : ""}`;
+
+    applyHeroColor();
+    const heroCover = content.querySelector<HTMLImageElement>("#home-hero-cover");
+    heroCover?.addEventListener("load", applyHeroColor, { once: true });
+    const heroPlay = content.querySelector<HTMLButtonElement>("#home-hero-play");
+    if (heroPlay) heroPlay.onclick = () => void player.playQueue(lastList, 0);
+    const heroLike = content.querySelector<HTMLButtonElement>("#home-hero-like");
+    if (heroLike && last) heroLike.onclick = () => void rateCurrent(likedIds.has(last.id) ? "remove" : "like");
+    content.querySelectorAll<HTMLButtonElement>("[data-jump]").forEach((button) => {
+      button.onclick = () => {
+        const carousel = content.querySelector<HTMLElement>(
+          `[data-carousel="${button.dataset.jump}"]`,
+        );
+        if (!carousel) return;
+        carousel.scrollIntoView({ behavior: "smooth", block: "start" });
+        carousel.classList.add("home-carousel--expanded");
+        const toggle = carousel.querySelector<HTMLButtonElement>("[data-expand]");
+        if (toggle) toggle.textContent = "Ver menos";
+      };
+    });
+    const artistGroups = topArtists();
+    content.querySelectorAll<HTMLButtonElement>("[data-artist]").forEach((card) => {
+      card.onclick = () => {
+        const group = artistGroups[Number(card.dataset.artist)];
+        if (!group) return;
+        const browseId = group[1][0]?.artistId;
+        if (browseId) {
+          void openArtist(browseId);
+          return;
+        }
+        debug("play:artist", { artist: group[0], count: group[1].length });
+        void player.playQueue(group[1], 0);
+      };
+    });
+    content.querySelectorAll<HTMLElement>("[data-carousel]").forEach((carousel) => {
+      const key = carousel.dataset.carousel ?? "";
+      const list = key === "liked" ? liked : recent;
+      const viewport = carousel.querySelector<HTMLElement>(".home-carousel__viewport");
+      const vp = viewport;
+      if (!vp) return;
+      let dragging = false;
+      let startX = 0;
+      let startScroll = 0;
+      let dragged = false;
+
+      const playCard = (index: number) => {
+        debug("play:carousel", { list: key, index, id: list[index]?.id ?? null });
+        void player.playQueue(list, index);
+      };
+      const endDrag = () => {
+        if (!dragging) return;
+        dragging = false;
+        vp.classList.remove("home-carousel__viewport--dragging");
+      };
+
+      vp.addEventListener("pointerdown", (event) => {
+        const target = event.target as HTMLElement;
+        if (event.button !== 0 || target.closest("[data-scroll], [data-add], [data-like-id]")) return;
+        event.preventDefault();
+        dragging = true;
+        dragged = false;
+        startX = event.clientX;
+        startScroll = vp.scrollLeft;
+        vp.setPointerCapture(event.pointerId);
+        vp.classList.add("home-carousel__viewport--dragging");
+      });
+      vp.addEventListener("pointermove", (event) => {
+        if (!dragging) return;
+        const delta = event.clientX - startX;
+        if (Math.abs(delta) > 4) dragged = true;
+        vp.scrollLeft = startScroll - delta;
+      });
+      vp.addEventListener("pointerup", (event) => {
+        if (!dragged) {
+          const card = document
+            .elementFromPoint(event.clientX, event.clientY)
+            ?.closest<HTMLElement>("[data-track]");
+          if (card) playCard(Number(card.dataset.track?.split(":")[1]));
+        }
+        endDrag();
+      });
+      vp.addEventListener("pointercancel", () => {
+        dragged = false;
+        endDrag();
+      });
+
+      carousel.querySelectorAll<HTMLButtonElement>("[data-track]").forEach((card) => {
+        card.onclick = () => playCard(Number(card.dataset.track?.split(":")[1]));
+      });
+      carousel.querySelectorAll<HTMLButtonElement>("[data-scroll]").forEach((arrow) => {
+        arrow.onclick = () => {
+          const direction = Number((arrow as HTMLElement).dataset.scroll) || 1;
+          viewport?.scrollBy({ left: direction * 396, behavior: "smooth" });
+        };
+      });
+      const expand = carousel.querySelector<HTMLButtonElement>("[data-expand]");
+      if (expand) {
+        expand.onclick = () => {
+          const expanded = carousel.classList.toggle("home-carousel--expanded");
+          expand.textContent = expanded ? "Ver menos" : "Ver todos";
+        };
+      }
+    });
+    content.querySelectorAll(".home-carousel-card__img").forEach((image) => {
+      image.addEventListener("error", () => {
+        const parent = (image as HTMLElement).parentElement;
+        if (parent) parent.classList.add("home-carousel-card__art--fallback");
+      }, { once: true });
+    });
+    content.querySelectorAll(".home-mosaic-card__img").forEach((image) => {
+      image.addEventListener("error", () => {
+        const parent = (image as HTMLElement).parentElement;
+        if (parent) parent.classList.add("home-mosaic-card__cover--fallback");
+      }, { once: true });
+    });
+    content.querySelectorAll<HTMLElement>("#home-hero, .home-mosaic-card, .home-carousel-card, .home-artist-card").forEach((element, index) => {
+      element.classList.add("home-enter");
+      element.style.animationDelay = `${Math.min(index * 40, 280)}ms`;
+    });
+    bindTrackRows(content);
+    return;
+  }
+  if (view === "detail" && detailPage) {
+    const page = detailPage;
+    const tracks = page.kind === "artist" ? page.popular : page.tracks;
+    content.innerHTML = `
+      <div class="detail-header" id="detail-header">
+        <img class="detail-header__cover" src="${escapeHtml(page.thumbnail)}" alt="" />
+        <div class="detail-header__info">
+          <button class="detail-back" id="detail-back">Volver</button>
+          <span class="detail-header__kind">${page.kind === "artist" ? "Artista" : "Álbum"}</span>
+          <h1>${escapeHtml(page.name)}</h1>
+          <p>${escapeHtml(page.kind === "artist" ? page.subscribers ?? "" : `${page.artist}${page.year ? " · " + page.year : ""}`)}</p>
+        </div>
+      </div>
+      <div class="section-head"><h1>${page.kind === "artist" ? "Populares" : "Canciones"}</h1><span>${tracks.length}</span></div>
+      <div class="track-list">
+        ${tracks.map((track, index) => `
+          <div class="track-row" data-index="${index}">
+            <div class="track-row__art"><img ${coverAttrs(track, 52)} alt="" loading="lazy" />${likeBadge(track.id)}</div>
+            <div class="track-row__main">
+              <div class="track-row__title">${escapeHtml(track.title)}</div>
+              <div class="track-row__sub">${escapeHtml(track.artist)}${track.album ? " · " + escapeHtml(track.album) : ""}</div>
+            </div>
+            <div class="track-row__duration">${escapeHtml(track.duration)}</div>
+            <button class="track-row__play" data-play="${index}" title="Reproducir">${icon("Play", 13)}</button>
+          </div>`).join("")}
+      </div>
+      ${page.kind === "artist" && page.albums.length ? `
+        <div class="section-head"><h1>Discografía</h1><span>${page.albums.length}</span></div>
+        <div class="playlist-grid">${page.albums.map((album, index) => `
+          <button class="playlist-card" data-detail-album="${index}">
+            <img class="playlist-card__cover" src="${escapeHtml(album.thumbnail)}" alt="" loading="lazy" />
+            <span class="playlist-card__title">${escapeHtml(album.title)}</span>
+            <span class="playlist-card__count">${escapeHtml(album.year ?? "")}</span>
+          </button>`).join("")}</div>` : ""}`;
+    const header = content.querySelector<HTMLElement>("#detail-header");
+    if (header) applyColors(header, page.thumbnail);
+    $<HTMLButtonElement>("#detail-back").onclick = () => {
+      view = detailFrom;
+      updateNav();
+      renderContent();
+    };
+    content.querySelectorAll<HTMLButtonElement>("[data-detail-album]").forEach((button) => {
+      button.onclick = () => {
+        if (page.kind !== "artist") return;
+        const album = page.albums[Number(button.dataset.detailAlbum)];
+        if (album) void openAlbum(album.browseId);
+      };
+    });
+    bindTrackRows(content);
+    bindAddButtons();
+    return;
+  }
+  if (view === "search") {
+    const query = searchInput.value.trim();
+    let body = `<div class="empty"><div class="empty__mark">${icon("Music2", 46)}</div><h1>Busca tu música</h1><p>Escribe un artista, canción o álbum y pulsa Enter.</p></div>`;
+    if (query) {
+      if (searchFilter === "songs") {
+        body = results.length
+          ? `<div class="section-head"><h1>Resultados</h1><span>${results.length} canciones</span></div>
+            <div class="track-list">${results.map((track, index) => `
+              <div class="track-row" data-index="${index}">
+                <div class="track-row__art"><img ${coverAttrs(track, 52)} alt="" loading="lazy" />${likeBadge(track.id)}${addBadge("results", index)}</div>
+                <div class="track-row__main">
+                  <div class="track-row__title">${escapeHtml(track.title)}</div>
+                  <div class="track-row__sub">${escapeHtml(track.artist)}${track.album ? " · " + escapeHtml(track.album) : ""}</div>
+                </div>
+                <div class="track-row__duration">${escapeHtml(track.duration)}</div>
+                <button class="track-row__play" data-play="${index}" title="Reproducir">${icon("Play", 13)}</button>
+              </div>`).join("")}</div>`
+          : `<div class="empty"><h1>Sin resultados</h1><p>Prueba con otro texto o desactiva «Solo favoritas».</p></div>`;
+      } else if (searchFilter === "albums" || searchFilter === "artists") {
+        const groups = searchFilter === "albums" ? groupTracks(results, "album") : groupTracks(results, "artist");
+        body = groups.length
+          ? `<div class="section-head"><h1>${searchFilter === "albums" ? "Álbumes" : "Artistas"}</h1><span>${groups.length}</span></div>
+            <div class="home-artists__grid">${groups.map(([name, tracks], index) => `
+              <button class="home-artist-card" data-group="${index}" aria-label="Reproducir ${escapeHtml(name)}">
+                <img ${coverAttrs(tracks[0], 120)} alt="" loading="lazy" decoding="async" />
+                <span class="home-artist-card__name">${escapeHtml(name)}</span>
+                <span class="home-artist-card__meta">${tracks.length} ${tracks.length === 1 ? "canción" : "canciones"}</span>
+              </button>`).join("")}</div>`
+          : `<div class="empty"><h1>Sin resultados</h1></div>`;
+      } else {
+        body = searchPlaylists.length
+          ? `<div class="section-head"><h1>Playlists</h1><span>${searchPlaylists.length}</span></div>
+            <div class="playlist-grid">${searchPlaylists.map((pl, index) => `
+              <button class="playlist-card" data-search-pl="${index}">
+                <span class="playlist-card__icon">${icon("Music2", 24)}</span>
+                <span class="playlist-card__title">${escapeHtml(pl.title)}</span>
+                <span class="playlist-card__count">${pl.count} canciones</span>
+              </button>`).join("")}</div>`
+          : `<div class="empty"><h1>Sin playlists</h1></div>`;
+      }
+    }
+    content.innerHTML = searchToolbarHtml() + body;
+    content.querySelectorAll<HTMLButtonElement>("[data-filter]").forEach((button) => {
+      button.onclick = () => {
+        searchFilter = button.dataset.filter as SearchFilter;
+        renderContent();
+      };
+    });
+    const favButton = content.querySelector<HTMLButtonElement>("#favorites-only");
+    if (favButton) {
+      favButton.onclick = () => {
+        favoritesOnly = !favoritesOnly;
+        if (searchInput.value.trim()) void doSearch();
+        else renderContent();
+      };
+    }
+    content.querySelectorAll<HTMLButtonElement>("[data-group]").forEach((button) => {
+      button.onclick = () => {
+        const group = searchGroups[Number(button.dataset.group)];
+        if (!group) return;
+        const browseId = group[1][0]?.artistId ?? group[1][0]?.albumId;
+        if (browseId) {
+          if (searchFilter === "artists") void openArtist(browseId);
+          else void openAlbum(browseId);
+          return;
+        }
+        void player.playQueue(group[1], 0);
+      };
+    });
+    content.querySelectorAll<HTMLButtonElement>("[data-search-pl]").forEach((button) => {
+      button.onclick = async () => {
+        const pl = searchPlaylists[Number(button.dataset.searchPl)];
+        if (!pl) return;
+        showSkeleton("rows", 6);
+        try {
+          const tracks = await api.playlistTracks(pl.id);
+          if (tracks.length) void player.playQueue(tracks, 0);
+        } catch (err) {
+          showError(String(err));
+        }
+      };
+    });
+    bindTrackRows(content);
+  } else {
+    if (!player.cookiePath) {
+      content.innerHTML = `
+        <div class="empty">
+          <div class="empty__mark">${icon("UserRound", 42)}</div>
+          <h1>Biblioteca</h1>
+          <p>Configura las cookies de tu cuenta para ver tus playlists.</p>
+          <button class="btn-primary" id="library-cookies">Configurar cookies</button>
+        </div>`;
+      $<HTMLButtonElement>("#library-cookies").onclick = openCookies;
+      return;
+    }
+    if (!playlists.length) {
+      content.innerHTML = `
+        <div class="empty">
+          <h1>Biblioteca</h1>
+          <p>No se encontraron playlists en esta cuenta.</p>
+        </div>`;
+      return;
+    }
+    content.innerHTML = `
+      <div class="section-head"><h1>Tu biblioteca</h1><span>${playlists.length} playlists</span></div>
+      <div class="playlist-grid">
+        ${playlists
+          .map(
+            (pl, i) => `
+          <button class="playlist-card" data-pl="${i}">
+            <span class="playlist-card__icon">${icon("Music2", 24)}</span>
+            <span class="playlist-card__title">${escapeHtml(pl.title)}</span>
+            <span class="playlist-card__count">${pl.count} canciones</span>
+          </button>`,
+          )
+          .join("")}
+      </div>`;
+    content.querySelectorAll<HTMLButtonElement>("[data-pl]").forEach((button) => {
+      button.onclick = async () => {
+        const pl = playlists[Number(button.dataset.pl)];
+        showSkeleton("rows", 6);
+        try {
+          results = await api.playlistTracks(pl.id);
+          view = "search";
+          updateNav();
+          renderContent();
+        } catch (err) {
+          showError(String(err));
+        }
+      };
+    });
+  }
+  bindShimmers();
+  bindAddButtons();
+  initPreline();
+}
+
+function updateNav() {
+  document.querySelectorAll<HTMLButtonElement>(".nav__item").forEach((button) => {
+    button.classList.toggle("active", button.dataset.view === view);
+  });
+}
+
+function renderQueue() {
+  const list = $<HTMLDivElement>("#queue-list");
+  if (!player.tracks.length) {
+    list.innerHTML = `<div class="queue-empty">La cola está vacía.</div>`;
+    return;
+  }
+  list.innerHTML = player.tracks
+    .map(
+      (track, index) => `
+      <div class="queue-row ${index === player.currentIndex ? "queue-row--active" : ""}" data-q="${index}" draggable="true" data-order="${index}">
+        <img ${coverAttrs(track, 42)} alt="" loading="lazy" />
+        <div>
+          <div class="queue-row__title">${escapeHtml(track.title)}</div>
+          <div class="queue-row__sub">${escapeHtml(track.artist)}</div>
+        </div>
+        ${index === player.currentIndex ? "" : `<span class="queue-row__remove" data-remove="${index}" role="button" tabindex="0" aria-label="Quitar de la cola">${icon("X", 13)}</span>`}
+      </div>`,
+    )
+    .join("");
+  list.querySelectorAll<HTMLElement>("[data-q]").forEach((row) => {
+    row.onclick = (event) => {
+      if ((event.target as HTMLElement).closest("[data-remove]")) return;
+      void player.playAt(Number(row.dataset.q));
+    };
+  });
+  list.querySelectorAll<HTMLElement>("[data-remove]").forEach((button) => {
+    button.onclick = (event) => {
+      event.stopPropagation();
+      player.removeFromQueue(Number(button.dataset.remove));
+    };
+  });
+  let draggedFrom = -1;
+  list.querySelectorAll<HTMLElement>("[data-order]").forEach((row) => {
+    row.ondragstart = () => { draggedFrom = Number(row.dataset.order); };
+    row.ondragover = (event) => event.preventDefault();
+    row.ondrop = (event) => {
+      event.preventDefault();
+      if (draggedFrom >= 0) player.reorderQueue(draggedFrom, Number(row.dataset.order));
+      draggedFrom = -1;
+    };
+  });
+}
+
+let lastRenderedTrack = "";
+let lastLoading = false;
+let lastPlaying = false;
+let lastShuffle = false;
+let lastRepeat = "";
+let lastMix = -1;
+let pinned = false;
+let lastLyricIndex = -1;
+let seeking = false;
+let lastSeekRatio = 0;
+
+/** Actualiza siempre la info de la pista; la cola solo se reconstruye al cambiar de pista. */
+function renderTrackInfo(rebuildQueue: boolean) {
+  const track = player.current;
+  const cover = $<HTMLImageElement>("#np-cover");
+  const wanted = track ? getCoverUrl(track, 56) : "";
+  if (cover.getAttribute("src") !== wanted) cover.src = wanted;
+  cover.dataset.coverId = track?.id ?? "";
+  cover.classList.toggle("cover--letterbox", Boolean(track && isCoverLetterboxed(wanted)));
+  const likedBadge = $<HTMLElement>("#np-liked");
+  likedBadge.dataset.likeId = track?.id ?? "";
+  likedBadge.classList.toggle("cover-like--on", Boolean(track && likedIds.has(track.id)));
+  $<HTMLElement>("#np-title").textContent = track?.title ?? "Nada en reproducción";
+  $<HTMLElement>("#np-artist").textContent = track?.artist ?? "\u00a0";
+  (document.querySelector(".app") as HTMLElement)?.style.setProperty(
+    "--now-cover",
+    track ? `url("${track.thumbnail.replace(/"/g, "%22")}")` : "none",
+  );
+  if (rebuildQueue) {
+    renderRating();
+    renderQueue();
+    if (track) paintWave($<HTMLElement>("#player-line"), track.id);
+  }
+  if (track) void loadLyrics(track.id);
+  if (npViewOpen && rebuildQueue) updateNowPlayingTrack();
+}
+
+function renderTransport() {
+  const playBtn = $<HTMLButtonElement>("#btn-play");
+  if (player.isLoading !== lastLoading || player.isPlaying !== lastPlaying) {
+    lastLoading = player.isLoading;
+    lastPlaying = player.isPlaying;
+    playBtn.disabled = lastLoading;
+    playBtn.innerHTML = lastLoading
+      ? '<span class="spinner spinner--button"></span>'
+      : lastPlaying
+        ? icon("Pause", 16)
+        : icon("Play", 16);
+    playBtn.setAttribute("aria-label", lastLoading ? "Cargando audio" : lastPlaying ? "Pausar" : "Reproducir");
+    const npPlay = document.querySelector<HTMLButtonElement>("#np-view [data-np-action='play']");
+    if (npPlay) {
+      npPlay.disabled = lastLoading;
+      npPlay.innerHTML = lastLoading
+        ? '<span class="spinner spinner--button"></span>'
+        : lastPlaying
+          ? icon("Pause", 20)
+          : icon("Play", 20);
+      npPlay.setAttribute("aria-label", lastLoading ? "Cargando audio" : lastPlaying ? "Pausar" : "Reproducir");
+    }
+    (document.querySelector(".app") as HTMLElement)?.classList.toggle("playing", lastPlaying && !lastLoading);
+  }
+  document.body.classList.toggle("app-paused", !player.isPlaying || player.isLoading);
+  $<HTMLButtonElement>("#btn-retry").classList.toggle("hidden", !player.lastError);
+  if (player.isShuffled !== lastShuffle) {
+    lastShuffle = player.isShuffled;
+    const shuffleBtn = $<HTMLButtonElement>("#btn-shuffle");
+    shuffleBtn.classList.toggle("active", lastShuffle);
+    shuffleBtn.setAttribute("aria-pressed", String(lastShuffle));
+    const npShuffle = document.querySelector<HTMLElement>("#np-view [data-np-action='shuffle']");
+    npShuffle?.classList.toggle("active", lastShuffle);
+  }
+  const mix = player.crossfade;
+  if (mix !== lastMix) {
+    lastMix = mix;
+    const mixBtn = $<HTMLButtonElement>("#btn-mix");
+    mixBtn.title = mix === 0 ? "Mezcla: desactivada" : `Mezcla: ${mix / 1000} s`;
+    mixBtn.classList.toggle("active", mix > 0);
+    mixBtn.setAttribute("aria-pressed", String(mix > 0));
+    if (mix > 0) mixBtn.dataset.badge = String(mix / 1000);
+    else delete mixBtn.dataset.badge;
+  }
+  if (player.repeatMode !== lastRepeat) {
+    lastRepeat = player.repeatMode;
+    const repeatBtn = $<HTMLButtonElement>("#btn-repeat");
+    repeatBtn.classList.toggle("active", lastRepeat !== "off");
+    repeatBtn.setAttribute("aria-pressed", String(lastRepeat !== "off"));
+    repeatBtn.title = `Repetir: ${lastRepeat}`;
+    if (lastRepeat === "one") repeatBtn.dataset.badge = "1";
+    else if (lastRepeat === "all") repeatBtn.dataset.badge = "∞";
+    else delete repeatBtn.dataset.badge;
+    const npRepeat = document.querySelector<HTMLElement>("#np-view [data-np-action='repeat']");
+    npRepeat?.classList.toggle("active", lastRepeat !== "off");
+  }
+  renderToggleStates();
+}
+
+function renderToggleStates() {
+  const set = (selector: string, active: boolean, title: string, badge = "") => {
+    const button = $<HTMLButtonElement>(selector);
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+    button.title = title;
+    if (badge) button.dataset.badge = badge;
+    else delete button.dataset.badge;
+  };
+  set("#btn-lyrics", lyricsOpen, "Letra");
+  set("#btn-queue", !queuePanel.classList.contains("hidden"), "Cola de reproducción");
+  const sleep = player.sleepRemaining;
+  set(
+    "#btn-sleep",
+    sleep > 0,
+    sleep > 0 ? `Temporizador: ${Math.ceil(sleep / 60_000)} min` : "Temporizador de sueño",
+    sleep > 0 ? String(Math.ceil(sleep / 60_000)) : "",
+  );
+  set("#btn-pin", pinned || miniPinned, "Siempre arriba");
+}
+
+function renderProgress() {
+  const ratio = player.audio.duration
+    ? player.audio.currentTime / player.audio.duration
+    : 0;
+  const percent = `${Math.min(100, Math.max(0, ratio * 100))}%`;
+  const seek = $<HTMLInputElement>("#seek");
+  if (!seeking) seek.value = String(ratio * 1000);
+  seek.style.setProperty("--fill", percent);
+  const progress = String(Math.min(1, Math.max(0, ratio)));
+  $<HTMLElement>("#player-line").style.setProperty("--p", progress);
+  if (npViewOpen) {
+    $<HTMLElement>("#np-wave").style.setProperty("--p", progress);
+    $<HTMLElement>("#np-time-current").textContent = formatTime(player.audio.currentTime);
+    $<HTMLElement>("#np-time-total").textContent = formatTime(player.audio.duration);
+    const npSeek = $<HTMLInputElement>("#np-seek");
+    if (!npDragging) npSeek.value = String(Math.round(ratio * 1000));
+    npSeek.setAttribute("aria-valuetext", `${formatTime(player.audio.currentTime)} de ${formatTime(player.audio.duration)}`);
+  }
+  const volume = $<HTMLInputElement>("#volume");
+  volume.style.setProperty("--fill", `${Math.round(player.vol * 100)}%`);
+  $<HTMLElement>("#time-current").textContent = formatTime(player.audio.currentTime);
+  $<HTMLElement>("#time-total").textContent = formatTime(player.audio.duration);
+  $<HTMLElement>("#player-error").textContent = player.lastError ?? "";
+  const remaining = player.sleepRemaining;
+  const label = $<HTMLElement>("#sleep-label");
+  label.textContent = remaining ? `${Math.ceil(remaining / 60_000)} min` : "";
+  label.classList.toggle("visible", remaining > 0);
+  $<HTMLButtonElement>("#btn-sleep").classList.toggle("active", remaining > 0);
+  const now = player.audio.currentTime;
+  if (!player.audio.paused && !player.audio.ended && player.current && !seeking && lastStatsTime > 0) {
+    const delta = now - lastStatsTime;
+    if (delta > 0 && delta < 5) player.addListening(player.current, delta);
+  }
+  lastStatsTime = now;
+}
+
+function renderPlayer() {
+  const trackId = player.current?.id ?? "";
+  const changed = trackId !== lastRenderedTrack;
+  lastRenderedTrack = trackId;
+  renderTrackInfo(changed);
+  renderTransport();
+  renderProgress();
+  updateLyricsHighlight();
+  refreshLikeBadges();
+}
+
+function showError(message: string) {
+  $<HTMLElement>("#player-error").textContent = message;
+  showToast(message, "error");
+}
+
+let toastTimer: number | undefined;
+function showToast(message: string, kind: "info" | "error" | "success" = "info") {
+  const toast = $<HTMLElement>("#toast");
+  toast.textContent = message;
+  toast.className = `toast${kind === "error" ? " toast--error" : kind === "success" ? " toast--success" : ""}`;
+  window.clearTimeout(toastTimer);
+  if (kind !== "error") toastTimer = window.setTimeout(() => toast.classList.add("hidden"), 3200);
+}
+
+async function doSearch() {
+  const query = searchInput.value.trim();
+  if (!query) return;
+  debug("search:start", { query });
+  showToast(`Buscando «${query}»...`);
+  showSkeleton("rows", 6);
+  try {
+    const q = query.toLowerCase();
+    const seenFavorites = new Set<string>();
+    results = favoritesOnly
+      ? [...liked, ...recent]
+          .filter((track) => `${track.title} ${track.artist} ${track.album ?? ""}`.toLowerCase().includes(q))
+          .filter((track) => {
+            if (seenFavorites.has(track.id)) return false;
+            seenFavorites.add(track.id);
+            return true;
+          })
+      : await api.search(query);
+    searchGroups = groupTracks(results, searchFilter === "albums" ? "album" : "artist");
+    searchPlaylists = playlists.filter((pl) => pl.title.toLowerCase().includes(q));
+    debug("search:ok", { count: results.length, filter: searchFilter, favoritesOnly });
+    view = "search";
+    updateNav();
+    renderContent();
+    showToast(results.length ? `${results.length} canciones encontradas` : "Sin resultados", results.length ? "success" : "info");
+  } catch (err) {
+    debug("search:error", { error: String(err) });
+    showError(String(err));
+  }
+}
+
+async function loadLibrary() {
+  try {
+    playlists = await api.accountPlaylists();
+    debug("library:ok", { source: "webview", count: playlists.length });
+  } catch (err) {
+    debug("library:webview-error", { error: String(err) });
+    try {
+      playlists = await api.playlists();
+      debug("library:fallback", { count: playlists.length });
+    } catch (err2) {
+      debug("library:fallback-error", { error: String(err2) });
+      playlists = [];
+    }
+  }
+}
+
+async function loadHome() {
+  try {
+    const [songs, state] = await Promise.all([api.liked(), api.getState()]);
+    liked = songs;
+    recent = state.recent ?? [];
+    likedIds = new Set(liked.map((track) => track.id));
+    debug("home:ok", { liked: liked.length, recent: recent.length });
+  } catch (err) {
+    debug("home:error", { error: String(err) });
+    showError(String(err));
+  }
+}
+
+function formatListening(seconds: number): string {
+  if (seconds < 60) return `${Math.round(seconds)} s`;
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.round((seconds % 3600) / 60);
+  return hours ? `${hours} h ${minutes} min` : `${minutes} min`;
+}
+
+function renderStats() {
+  const stats = player.stats;
+  const items = Object.values(stats.items);
+  const total = items.reduce((sum, item) => sum + item.seconds, 0);
+  const songs = [...items].sort((a, b) => b.seconds - a.seconds).slice(0, 5);
+  const artists = new Map<string, number>();
+  for (const item of items) artists.set(item.artist, (artists.get(item.artist) ?? 0) + item.seconds);
+  const topArtists = [...artists.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5);
+  const weeks = Object.entries(stats.weeks).sort((a, b) => a[0].localeCompare(b[0])).slice(-8);
+  const maxWeek = Math.max(1, ...weeks.map(([, seconds]) => seconds));
+  const year = String(new Date().getFullYear());
+  $<HTMLElement>("#stats-body").innerHTML = `
+    <p class="modal__text">Tiempo total: <strong>${formatListening(total)}</strong> · Este año: <strong>${formatListening(stats.years[year] ?? 0)}</strong></p>
+    <div class="section-head"><h1>Tus canciones</h1><span>${songs.length}</span></div>
+    <div class="stats-list">${songs.map((song, i) => `<div class="stats-row"><span>${i + 1}</span><span>${escapeHtml(song.title)}</span><small>${escapeHtml(song.artist)} · ${song.plays} veces · ${formatListening(song.seconds)}</small></div>`).join("") || "<p class='lyrics-empty'>Aún no hay datos.</p>"}</div>
+    <div class="section-head"><h1>Tus artistas</h1><span>${topArtists.length}</span></div>
+    <div class="stats-list">${topArtists.map(([artist, seconds], i) => `<div class="stats-row"><span>${i + 1}</span><span>${escapeHtml(artist)}</span><small>${formatListening(seconds)}</small></div>`).join("") || "<p class='lyrics-empty'>Aún no hay datos.</p>"}</div>
+    <div class="section-head"><h1>Por semana</h1><span>últimas 8</span></div>
+    <div class="stats-weeks">${weeks.map(([week, seconds]) => `<div class="stats-week"><span>${week}</span><i style="width:${Math.round((seconds / maxWeek) * 100)}%"></i><small>${formatListening(seconds)}</small></div>`).join("") || "<p class='lyrics-empty'>Aún no hay datos.</p>"}</div>`;
+}
+
+async function exportBackup() {
+  const path = $<HTMLInputElement>("#backup-path").value.trim();
+  if (!path) {
+    showToast("Escribe la ruta del archivo de respaldo", "error");
+    return;
+  }
+  try {
+    const [state, favorites] = await Promise.all([api.getState(), api.liked().catch(() => [])]);
+    const payload = {
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      state,
+      liked: favorites,
+      playlists,
+    };
+    await api.backupExport(path, JSON.stringify(payload, null, 2));
+    debug("backup:export", { path, liked: favorites.length, recent: state.recent?.length ?? 0, playlists: playlists.length });
+    showToast("Respaldo exportado", "success");
+  } catch (err) {
+    debug("backup:export-error", { error: String(err) });
+    showToast(`No se pudo exportar: ${String(err)}`, "error");
+  }
+}
+
+async function importBackup() {
+  const path = $<HTMLInputElement>("#backup-path").value.trim();
+  if (!path) {
+    showToast("Escribe la ruta del archivo de respaldo", "error");
+    return;
+  }
+  try {
+    const raw = await api.backupImport(path);
+    const data = JSON.parse(raw) as { version?: number; state?: PersistedState; liked?: Track[]; playlists?: Playlist[] };
+    if (data.version !== 1 || !data.state || !Array.isArray(data.state.queue)) {
+      throw new Error("Formato de respaldo no válido");
+    }
+    await api.saveState(data.state);
+    liked = data.liked ?? [];
+    likedIds = new Set(liked.map((track) => track.id));
+    playlists = data.playlists ?? [];
+    debug("backup:import", { path, liked: liked.length, recent: data.state.recent?.length ?? 0, playlists: playlists.length });
+    showToast("Respaldo importado; reiniciando…", "success");
+    window.setTimeout(() => window.location.reload(), 600);
+  } catch (err) {
+    debug("backup:import-error", { error: String(err) });
+    showToast(`No se pudo importar: ${String(err)}`, "error");
+  }
+}
+
+async function rateCurrent(rating: "like" | "dislike" | "remove") {
+  const track = player.current;
+  if (!track) return;
+  if (!player.cookiePath) {
+    showToast("Inicia sesión para valorar canciones", "error");
+    return;
+  }
+  try {
+    debug("rate:start", { id: track.id, rating });
+    await api.rateTrack(track.id, rating);
+    debug("rate:ok", { id: track.id, rating });
+    if (rating === "like") {
+      likedIds.add(track.id);
+      dislikedIds.delete(track.id);
+    } else if (rating === "dislike") {
+      dislikedIds.add(track.id);
+      likedIds.delete(track.id);
+    } else {
+      likedIds.delete(track.id);
+      dislikedIds.delete(track.id);
+    }
+    renderRating();
+    showToast(rating === "like" ? "Añadido a Me gusta" : rating === "dislike" ? "Marcado como no me gusta" : "Valoración eliminada", "success");
+  } catch (err) {
+    debug("rate:error", { id: track.id, rating, error: String(err) });
+    showError(String(err));
+  }
+}
+
+function renderRating() {
+  const id = player.current?.id ?? "";
+  const likeBtn = $<HTMLButtonElement>("#btn-like");
+  const dislikeBtn = $<HTMLButtonElement>("#btn-dislike");
+  likeBtn.classList.toggle("active", likedIds.has(id));
+  dislikeBtn.classList.toggle("active", dislikedIds.has(id));
+  likeBtn.setAttribute("aria-pressed", String(likedIds.has(id)));
+  dislikeBtn.setAttribute("aria-pressed", String(dislikedIds.has(id)));
+  const heroTrack = recent[0] ?? player.current;
+  const heroLike = document.querySelector<HTMLButtonElement>("#home-hero-like");
+  if (heroLike && heroTrack) {
+    const isLiked = likedIds.has(heroTrack.id);
+    heroLike.classList.toggle("active", isLiked);
+    heroLike.setAttribute("aria-pressed", String(isLiked));
+    heroLike.title = isLiked ? "Quitar de Me gusta" : "Me gusta";
+  }
+  refreshLikeBadges();
+}
+
+async function openLoginWindow() {
+  try {
+    debug("login:open:start");
+    await api.openLogin();
+    debug("login:open:ok");
+    $<HTMLElement>("#login-status").classList.remove("hidden");
+    showToast("Completa el inicio de sesión en la ventana abierta");
+  } catch (err) {
+    debug("login:open:error", { error: String(err) });
+    showError(String(err));
+  }
+}
+
+async function completeLogin() {
+  if (loginBusy) return;
+  loginBusy = true;
+  const button = $<HTMLButtonElement>("#btn-login-done");
+  button.setAttribute("disabled", "true");
+  try {
+    debug("login:finish:start");
+    const ok = await api.finishLogin();
+    debug("login:finish:result", { ok });
+    if (!ok) {
+      showToast("Aún no detectamos la sesión. Inicia sesión y vuelve a pulsar.", "error");
+      return;
+    }
+    await player.refreshAccount();
+    $<HTMLElement>("#account-label").textContent = "Cuenta conectada";
+    closeCookies();
+    showToast("Sesión iniciada correctamente", "success");
+    await loadHome();
+    await loadLibrary();
+    renderContent();
+    debug("login:done");
+  } catch (err) {
+    debug("login:finish:error", { error: String(err) });
+    showError(String(err));
+  } finally {
+    loginBusy = false;
+    button.removeAttribute("disabled");
+    $<HTMLElement>("#login-status").classList.add("hidden");
+  }
+}
+
+/** La silueta se dibuja una vez por canción y al redimensionar, nunca en cada tick. */
+function paintWave(strip: HTMLElement, id: string) {
+  const canvas = strip.querySelector<HTMLCanvasElement>("canvas");
+  if (!canvas) return;
+  const rect = strip.getBoundingClientRect();
+  if (rect.width < 1 || rect.height < 1) return;
+  const mask = drawWave(canvas, id, rect.width, rect.height, window.devicePixelRatio || 1);
+  if (mask) strip.style.setProperty("--wave-mask", `url("${mask}")`);
+}
+
+function updateNowPlayingTrack() {
+  const track = player.current;
+  if (!track || track.id === lastNpTrackId) return;
+  lastNpTrackId = track.id;
+  const url = getCoverUrl(track, 512);
+  const cover = $<HTMLImageElement>("#np-view-cover");
+  const backdrop = $<HTMLImageElement>("#np-view-backdrop");
+  if (cover.getAttribute("src") !== url) cover.src = url;
+  if (backdrop.getAttribute("src") !== url) backdrop.src = url;
+  $<HTMLElement>("#np-view-title").textContent = track.title;
+  $<HTMLElement>("#np-view-artist").textContent = track.artist;
+  window.clearTimeout(manualTimer);
+  manualOffset = 0;
+  manualUntil = 0;
+  $<HTMLElement>("#np-wave").style.setProperty("--p", "0");
+  paintWave($<HTMLElement>("#np-wave"), track.id);
+  void loadLyrics(track.id);
+  if (npViewOpen && !reducedMotion()) {
+    for (const selector of ["#np-view-cover", "#np-view-backdrop", "#np-view-title", "#np-view-artist", "#np-lyrics"]) {
+      $<HTMLElement>(selector).animate([{ opacity: 0 }, { opacity: 1 }], { duration: 250, easing: "ease-out" });
+    }
+  }
+}
+
+function openNowPlaying(opener?: HTMLElement) {
+  const track = player.current;
+  if (!track || npViewOpen || compact) return;
+  if (lyricsOpen) {
+    $<HTMLElement>("#lyrics-panel").classList.add("hidden");
+    lyricsOpen = false;
+    renderToggleStates();
+  }
+  npOpener = opener ?? document.activeElement as HTMLElement;
+  npViewOpen = true;
+  $<HTMLElement>("#np-view").classList.remove("hidden");
+  $<HTMLElement>(".shell").inert = true;
+  $<HTMLElement>(".player").inert = true;
+  updateNowPlayingTrack();
+  const volume = $<HTMLInputElement>("#np-volume");
+  volume.value = String(player.vol);
+  volume.style.setProperty("--fill", `${Math.round(player.vol * 100)}%`);
+  renderProgress();
+  lastLyricIndex = -1;
+  updateLyricsHighlight(true);
+  npTabbed = false;
+  const view = $<HTMLElement>("#np-view");
+  npAnim?.cancel();
+  if (!reducedMotion()) {
+    npAnim = view.animate(
+      [{ opacity: 0, transform: "translateY(16px)" }, { opacity: 1, transform: "none" }],
+      { duration: 300, easing: "ease-out" },
+    );
+  }
+  view.focus();
+}
+
+function closeNowPlaying() {
+  if (!npViewOpen) return;
+  npViewOpen = false;
+  npTabbed = false;
+  const view = $<HTMLElement>("#np-view");
+  for (const animation of view.getAnimations()) animation.cancel();
+  const finish = () => {
+    view.classList.add("hidden");
+    npAnim = null;
+  };
+  npAnim?.cancel();
+  if (reducedMotion()) {
+    finish();
+  } else {
+    npAnim = view.animate(
+      [{ opacity: 1, transform: "none" }, { opacity: 0, transform: "translateY(16px)" }],
+      { duration: 300, easing: "ease-in" },
+    );
+    npAnim.onfinish = finish;
+  }
+  $<HTMLElement>(".shell").inert = false;
+  $<HTMLElement>(".player").inert = false;
+  npOpener?.focus();
+  npOpener = null;
+}
+
+function trapNpFocus(event: KeyboardEvent) {
+  const view = $<HTMLElement>("#np-view");
+  const focusable = [...view.querySelectorAll<HTMLElement>("button, input, [tabindex]:not([tabindex='-1'])")]
+    .filter((element) => !element.hasAttribute("disabled"));
+  if (!focusable.length) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (!focusable.includes(document.activeElement as HTMLElement)) {
+    event.preventDefault();
+    (event.shiftKey ? last : first).focus();
+    return;
+  }
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
+function lyricsHtml(): string {
+  if (lyricsError) {
+    return `<p class="lyrics-empty">No se pudo cargar la letra. <button class="lyrics-retry" data-lyrics-retry aria-label="Reintentar carga de letra">Reintentar</button></p>`;
+  }
+  if (!lyricLines.length) return `<p class="lyrics-empty">No hay letra disponible para esta canción.</p>`;
+  const note = lyricsSynced ? "" : `<p class="lyrics-note">Letra sin sincronización</p>`;
+  return note + lyricLines.map((line, i) => `<p class="lyric-line" data-i="${i}">${escapeHtml(line.text) || "&nbsp;"}</p>`).join("");
+}
+
+function npLyricsFades(): string {
+  return `<div class="np-lyrics-fade np-lyrics-fade--top"></div><div class="np-lyrics-fade np-lyrics-fade--bottom"></div>`;
+}
+
+function npLyricsMessage(): string {
+  const message = lyricsError
+    ? `<p class="lyrics-empty">No se pudo cargar la letra. <button class="lyrics-retry" data-lyrics-retry aria-label="Reintentar carga de letra">Reintentar</button></p>`
+    : lyricsLoading
+      ? skeletonHtml("rows", 4)
+      : `<p class="lyrics-empty">No hay letra disponible para esta canción.</p>`;
+  return `<div class="np-lyrics-message">${message}</div>${npLyricsFades()}`;
+}
+
+function cacheLyricOffsets() {
+  const track = document.querySelector<HTMLElement>("#np-lyrics-track");
+  if (!track) {
+    lyricOffsets = [];
+    return;
+  }
+  lyricOffsets = [...track.querySelectorAll<HTMLElement>(".lyric-line")].map((line) => ({
+    top: line.offsetTop,
+    height: line.offsetHeight,
+  }));
+}
+
+function lyricAutoY(index: number): number {
+  const viewport = $<HTMLElement>("#np-lyrics");
+  const line = lyricOffsets[index];
+  if (!line) return 0;
+  const first = lyricOffsets[0];
+  const last = lyricOffsets[lyricOffsets.length - 1];
+  const center = viewport.clientHeight / 2;
+  const min = center - (last.top + last.height / 2);
+  const max = center - (first.top + first.height / 2);
+  return Math.max(min, Math.min(max, center - (line.top + line.height / 2)));
+}
+
+function applyLyricTransform(smooth = true) {
+  const track = document.querySelector<HTMLElement>("#np-lyrics-track");
+  if (!track || lastLyricIndex < 0) return;
+  track.classList.toggle("is-manual", !smooth);
+  const min = lyricAutoY(lyricOffsets.length - 1);
+  const max = lyricAutoY(0);
+  currentLyricY = Math.max(min, Math.min(max, lyricAutoY(lastLyricIndex) + manualOffset));
+  track.style.transform = `translateY(${currentLyricY}px)`;
+}
+
+function updateLyricDistances(active: number) {
+  const lines = [...document.querySelectorAll<HTMLElement>("#np-lyrics-track .lyric-line")];
+  if (!lines.length) return;
+  for (const line of document.querySelectorAll<HTMLElement>("#np-lyrics-track .lyric-line[data-dist]")) {
+    line.removeAttribute("data-dist");
+  }
+  const from = Math.max(0, active - 3);
+  const to = Math.min(lines.length - 1, active + 3);
+  for (let i = from; i <= to; i += 1) lines[i].dataset.dist = String(Math.abs(i - active));
+  lyricRange = [from, to];
+}
+
+function updateLyricButton(active: number) {
+  const button = $<HTMLButtonElement>("#np-lyrics-now");
+  if (!button) return;
+  button.hidden = performance.now() >= manualUntil || Math.abs(currentLyricY - lyricAutoY(active)) <= 24;
+}
+
+function renderNpLyrics() {
+  const body = document.querySelector<HTMLElement>("#np-lyrics");
+  if (!body) return;
+  window.clearTimeout(manualTimer);
+  manualOffset = 0;
+  manualUntil = 0;
+  lyricRange = [-1, -1];
+  lastLyricIndex = -1;
+  if (!lyricLines.length || lyricsError || lyricsLoading) {
+    body.innerHTML = npLyricsMessage();
+    return;
+  }
+  const note = lyricsSynced ? "" : `<p class="lyrics-note np-lyrics-note">Letra sin sincronización</p>`;
+  const lines = lyricLines
+    .map((line, i) => `<p class="lyric-line" data-i="${i}">${escapeHtml(line.text) || "&nbsp;"}</p>`)
+    .join("");
+  body.innerHTML = `${note}<div class="np-lyrics-track" id="np-lyrics-track">${lines}</div>${npLyricsFades()}<button class="np-lyrics-now" id="np-lyrics-now" hidden>Línea actual</button>`;
+  cacheLyricOffsets();
+  if (npViewOpen) updateLyricsHighlight(true);
+}
+
+function renderPanelLyrics() {
+  $<HTMLElement>("#lyrics-body").innerHTML = lyricsHtml();
+}
+
+async function loadLyrics(trackId: string, force = false) {
+  if (!force && trackId === lastLyricId) return;
+  const cached = !force ? lyricsCache.get(trackId) : undefined;
+  if (cached) {
+    lyricLines = cached.lines;
+    lyricsSynced = cached.synced;
+    lyricsError = false;
+    lyricsLoading = false;
+  } else {
+    if (trackId === lastLyricId && !force) return;
+    lastLyricId = trackId;
+    lyricLines = [];
+    lyricsSynced = false;
+    lyricsError = false;
+    lyricsLoading = true;
+    lastLyricIndex = -1;
+    renderPanelLyrics();
+    renderNpLyrics();
+    try {
+      const result = await api.lyrics(trackId);
+      if (player.current?.id !== trackId) {
+        lyricsLoading = false;
+        return;
+      }
+      lyricLines = result.lines ?? [];
+      lyricsSynced = Boolean(result.synced);
+      lyricsCache.set(trackId, { lines: lyricLines, synced: lyricsSynced });
+    } catch {
+      lyricLines = [];
+      lyricsError = true;
+    }
+    lyricsLoading = false;
+  }
+  lastLyricIndex = -1;
+  renderPanelLyrics();
+  renderNpLyrics();
+}
+
+function updateLyricsHighlight(force = false) {
+  if (!lyricLines.length || (!lyricsOpen && !npViewOpen)) return;
+  let active = -1;
+  if (lyricsSynced) {
+    const now = player.audio.currentTime + 0.2;
+    active = 0;
+    for (let i = 0; i < lyricLines.length; i += 1) {
+      if (now >= lyricLines[i].time) active = i;
+      else break;
+    }
+  }
+  if (lyricsOpen && active !== lastLyricIndex) {
+    const panel = $<HTMLElement>("#lyrics-body");
+    panel.querySelectorAll<HTMLElement>(".lyric-line").forEach((el) => {
+      el.classList.toggle("active", Number(el.dataset.i) === active);
+    });
+    panel.querySelector<HTMLElement>(".lyric-line.active")?.scrollIntoView({ block: "center", behavior: "auto" });
+  }
+  if (!npViewOpen || document.body.classList.contains("app-hidden")) {
+    lastLyricIndex = active;
+    return;
+  }
+  if (!force && active === lastLyricIndex) return;
+  lastLyricIndex = active;
+  if (active < 0) {
+    for (const line of document.querySelectorAll<HTMLElement>("#np-lyrics-track .lyric-line[data-dist]")) {
+      line.removeAttribute("data-dist");
+    }
+    lyricRange = [-1, -1];
+    return;
+  }
+  updateLyricDistances(active);
+  // La línea activa pasa a peso 700 y puede volver a ajustarse: medimos de nuevo
+  // antes de centrar, si no el bloque salta arriba/abajo al cambiar de línea.
+  cacheLyricOffsets();
+  applyLyricTransform(true);
+  updateLyricButton(active);
+}
+
+function openCookies() {
+  debug("modal:cookies:open", { connected: Boolean(player.cookiePath) });
+  $<HTMLInputElement>("#cookies-path").value = player.cookiePath ?? "";
+  $<HTMLElement>("#cookies-modal").classList.remove("hidden");
+  $<HTMLButtonElement>("#btn-login").focus();
+}
+
+function closeCookies() {
+  $<HTMLElement>("#cookies-modal").classList.add("hidden");
+  void api.closeLogin();
+  $<HTMLButtonElement>("#cookies-btn").focus();
+}
+
+async function importCookies() {
+  const path = $<HTMLInputElement>("#cookies-path").value.trim() || null;
+  try {
+    await api.setCookies(path);
+    const saved = await api.getState();
+    if (path && saved.cookiesPath !== path) {
+      showToast("La ruta no existe o no es válida", "error");
+      return;
+    }
+    player.setCookiesPath(path);
+    $<HTMLElement>("#account-label").textContent = path ? "Cuenta conectada" : "Sin iniciar sesión";
+    closeCookies();
+    showToast(path ? "Cuenta conectada" : "Cuenta desconectada", "success");
+    if (view === "library") await loadLibrary();
+    renderContent();
+  } catch (err) {
+    showError(String(err));
+  }
+}
+
+function openContextMenu(event: MouseEvent) {
+  event.preventDefault();
+  const menu = $<HTMLElement>("#context-menu");
+  const target = event.target as HTMLElement;
+  const card = target.closest<HTMLElement>("[data-track]");
+  const queueRow = target.closest<HTMLElement>("[data-q]");
+  const trackRow = target.closest<HTMLElement>(".track-row[data-index]");
+  const artistCard = target.closest<HTMLElement>("[data-artist]");
+  const inPlayer = Boolean(target.closest(".player"));
+
+  let track: Track | null = null;
+  let list: Track[] = [];
+  let index = 0;
+  if (card) {
+    const [key, raw] = (card.dataset.track ?? "").split(":");
+    list = key === "liked" ? liked : key === "recent" ? recent : results;
+    index = Number(raw);
+    track = list[index] ?? null;
+  } else if (queueRow) {
+    list = player.tracks;
+    index = Number(queueRow.dataset.q);
+    track = list[index] ?? null;
+  } else if (trackRow) {
+    list = results;
+    index = Number(trackRow.dataset.index);
+    track = list[index] ?? null;
+  } else if (inPlayer) {
+    track = player.current;
+    list = player.tracks;
+    index = player.currentIndex;
+  } else if (artistCard) {
+    list = topArtists()[Number(artistCard.dataset.artist)]?.[1] ?? [];
+    track = list[0] ?? null;
+  }
+
+  const items: { label: string; action: () => void }[] = [];
+  if (track) {
+    const current = track;
+    items.push({ label: "Reproducir", action: () => void player.playQueue(list, index) });
+    items.push({ label: "Añadir a la cola", action: () => player.addToQueue(current) });
+    items.push({
+      label: likedIds.has(current.id) ? "Quitar de Me gusta" : "Me gusta",
+      action: () => void rateCurrent(likedIds.has(current.id) ? "remove" : "like"),
+    });
+  }
+  if (inPlayer) {
+    items.push({ label: "Mostrar letra", action: () => $<HTMLButtonElement>("#btn-lyrics").click() });
+    items.push({ label: "Mostrar cola", action: () => $<HTMLButtonElement>("#btn-queue").click() });
+  }
+  if (!items.length) return;
+
+  menu.innerHTML = items
+    .map((item, i) => `<button class="context-menu__item" data-mi="${i}" role="menuitem">${escapeHtml(item.label)}</button>`)
+    .join("");
+  menu.hidden = false;
+  menu.style.left = `${Math.min(event.clientX, window.innerWidth - 215)}px`;
+  menu.style.top = `${Math.min(event.clientY, window.innerHeight - items.length * 38 - 24)}px`;
+  menu.querySelectorAll<HTMLButtonElement>("[data-mi]").forEach((button) => {
+    button.onclick = () => {
+      items[Number(button.dataset.mi)].action();
+      menu.hidden = true;
+    };
+  });
+}
+
+function bindEvents() {
+  searchInput.addEventListener("input", () => {
+    window.clearTimeout(suggestTimer);
+    suggestTimer = window.setTimeout(renderSuggestions, 180);
+  });
+  searchInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      $<HTMLElement>("#search-suggestions").hidden = true;
+      void doSearch();
+    }
+  });
+  document.querySelector<HTMLElement>(".now-playing")?.addEventListener("click", (event) => {
+    if ((event.target as HTMLElement).closest("button")) return;
+    openNowPlaying(event.currentTarget as HTMLElement);
+  });
+  $<HTMLButtonElement>("#np-back").onclick = closeNowPlaying;
+  $<HTMLElement>("#np-view").addEventListener("click", (event) => {
+    const target = event.target as HTMLElement;
+    const action = target.closest<HTMLElement>("[data-np-action]")?.dataset.npAction;
+    if (action) {
+      if (action === "queue") {
+        closeNowPlaying();
+        $<HTMLButtonElement>("#btn-queue").click();
+      } else {
+        const source = action === "play" ? "#btn-play" : action === "prev" ? "#btn-prev" : action === "next" ? "#btn-next" : action === "shuffle" ? "#btn-shuffle" : action === "repeat" ? "#btn-repeat" : "#btn-like";
+        $<HTMLButtonElement>(source).click();
+      }
+      return;
+    }
+    if (target.closest("[data-lyrics-retry]") && player.current) void loadLyrics(player.current.id, true);
+  });
+  $<HTMLInputElement>("#np-volume").oninput = (event) => {
+    const input = event.currentTarget as HTMLInputElement;
+    player.setVolume(Number(input.value));
+    input.style.setProperty("--fill", `${Math.round(player.vol * 100)}%`);
+  };
+  const npWave = $<HTMLElement>("#np-wave");
+  const npTip = $<HTMLElement>("#np-wave-tip");
+  const seekFromEvent = (event: MouseEvent) => {
+    const rect = npWave.getBoundingClientRect();
+    return Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+  };
+  const showTip = (event: MouseEvent) => {
+    npTip.textContent = formatTime(seekFromEvent(event) * (player.audio.duration || 0));
+    npTip.style.left = `${seekFromEvent(event) * 100}%`;
+    npTip.hidden = false;
+  };
+  npWave.addEventListener("pointerdown", (event) => {
+    if (!Number.isFinite(player.audio.duration) || player.audio.duration <= 0) return;
+    npDragging = true;
+    npWave.setPointerCapture(event.pointerId);
+    npWave.classList.add("is-dragging");
+    player.seek(seekFromEvent(event));
+    lastDragSeek = performance.now();
+    showTip(event);
+  });
+  npWave.addEventListener("pointermove", (event) => {
+    if (npDragging && performance.now() - lastDragSeek >= 100) {
+      lastDragSeek = performance.now();
+      player.seek(seekFromEvent(event));
+    }
+    showTip(event);
+  });
+  const endDrag = (event: PointerEvent) => {
+    if (!npDragging) return;
+    if (Number.isFinite(player.audio.duration) && player.audio.duration > 0) player.seek(seekFromEvent(event));
+    npDragging = false;
+    npWave.classList.remove("is-dragging");
+    npTip.hidden = true;
+    if (npWave.hasPointerCapture(event.pointerId)) npWave.releasePointerCapture(event.pointerId);
+  };
+  npWave.addEventListener("pointerup", endDrag);
+  npWave.addEventListener("pointercancel", endDrag);
+  npWave.addEventListener("pointerleave", () => {
+    if (!npDragging) npTip.hidden = true;
+  });
+  const npSeek = $<HTMLInputElement>("#np-seek");
+  npSeek.oninput = () => {
+    const duration = player.audio.duration;
+    if (Number.isFinite(duration) && duration > 0) player.seek((Number(npSeek.value) / 1000) * duration);
+  };
+  npSeek.onkeydown = (event) => {
+    const duration = player.audio.duration;
+    if (!Number.isFinite(duration) || duration <= 0) return;
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      player.seek(Math.max(0, (player.audio.currentTime - 5) / duration));
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      player.seek(Math.min(1, (player.audio.currentTime + 5) / duration));
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      player.seek(0);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      player.seek(1);
+    }
+  };
+  const npLyrics = $<HTMLElement>("#np-lyrics");
+  npLyrics.addEventListener("click", (event) => {
+    const target = event.target as HTMLElement;
+    if (target.closest("#np-lyrics-now")) {
+      window.clearTimeout(manualTimer);
+      manualOffset = 0;
+      manualUntil = 0;
+      applyLyricTransform(true);
+      $<HTMLButtonElement>("#np-lyrics-now").hidden = true;
+      return;
+    }
+    const line = target.closest<HTMLElement>(".lyric-line");
+    if (!line || !lyricsSynced) return;
+    const time = lyricLines[Number(line.dataset.i)]?.time;
+    const duration = player.audio.duration;
+    if (time == null || time < 0 || !Number.isFinite(duration) || duration <= 0) return;
+    player.seek(time / duration);
+  });
+  npLyrics.addEventListener("wheel", (event) => {
+    if (!npViewOpen || !lyricsSynced || !lyricLines.length || lastLyricIndex < 0) return;
+    event.preventDefault();
+    manualOffset -= event.deltaY;
+    manualUntil = performance.now() + 4000;
+    window.clearTimeout(manualTimer);
+    manualTimer = window.setTimeout(() => {
+      manualOffset = 0;
+      manualUntil = 0;
+      applyLyricTransform(true);
+      const button = document.querySelector<HTMLButtonElement>("#np-lyrics-now");
+      if (button) button.hidden = true;
+    }, 4000);
+    applyLyricTransform(false);
+    updateLyricButton(lastLyricIndex);
+  }, { passive: false });
+
+  document.querySelectorAll<HTMLButtonElement>(".nav__item").forEach((button) => {
+    button.onclick = async () => {
+      view = button.dataset.view as View;
+      updateNav();
+      if (view === "library") await loadLibrary();
+      if (view === "home") await loadHome();
+      renderContent();
+    };
+  });
+
+  // Los botones dentro de secciones (Inicio) ya tienen su propio handler;
+  // este global es solo para los resultados de búsqueda.
+  content.addEventListener("click", (event) => {
+    const target = event.target as HTMLElement;
+    if (target.closest("[data-list]")) return;
+    const button = target.closest<HTMLButtonElement>("[data-play]");
+    if (!button) return;
+    const index = Number(button.dataset.play);
+    debug("play:queue", { list: "results", index, id: results[index]?.id ?? null });
+    void player.playQueue(results, index);
+  });
+
+  content.addEventListener("dblclick", (event) => {
+    const target = event.target as HTMLElement;
+    if (target.closest("[data-list]")) return;
+    const row = target.closest<HTMLElement>(".track-row");
+    if (row && !(target as HTMLElement).closest("button")) {
+      void player.playQueue(results, Number(row.dataset.index));
+    }
+  });
+
+  $<HTMLButtonElement>("#btn-play").onclick = () => {
+    debug("control:toggle", { playing: player.isPlaying, id: player.current?.id ?? null });
+    player.toggle();
+  };
+  $<HTMLButtonElement>("#btn-next").onclick = () => {
+    debug("control:next");
+    player.next();
+  };
+  $<HTMLButtonElement>("#btn-prev").onclick = () => {
+    debug("control:prev");
+    player.prev();
+  };
+  $<HTMLButtonElement>("#btn-shuffle").onclick = () => player.toggleShuffle();
+  $<HTMLButtonElement>("#btn-mix").onclick = () => player.cycleCrossfade();
+  $<HTMLButtonElement>("#btn-repeat").onclick = () => player.cycleRepeat();
+  $<HTMLButtonElement>("#btn-retry").onclick = () => {
+    debug("control:retry", { id: player.current?.id ?? null });
+    player.retry();
+  };
+  $<HTMLButtonElement>("#btn-like").onclick = () => {
+    const id = player.current?.id;
+    if (!id) return;
+    void rateCurrent(likedIds.has(id) ? "remove" : "like");
+  };
+  $<HTMLButtonElement>("#btn-dislike").onclick = () => {
+    const id = player.current?.id;
+    if (!id) return;
+    void rateCurrent(dislikedIds.has(id) ? "remove" : "dislike");
+  };
+
+  const sleepChoices = [0, 15, 30, 60];
+  let sleepIndex = 0;
+  $<HTMLButtonElement>("#btn-sleep").onclick = () => {
+    sleepIndex = (sleepIndex + 1) % sleepChoices.length;
+    player.setSleepTimer(sleepChoices[sleepIndex]);
+    renderToggleStates();
+    showToast(sleepChoices[sleepIndex] ? `Pausa en ${sleepChoices[sleepIndex]} min` : "Temporizador desactivado");
+  };
+
+  $<HTMLButtonElement>("#btn-mini").onclick = async () => {
+    if (npViewOpen) closeNowPlaying();
+    compact = !compact;
+    const win = getCurrentWindow();
+    await win.setSize(new PhysicalSize(compact ? 420 : 1180, compact ? 260 : 760));
+    document.querySelector(".app")?.classList.toggle("compact", compact);
+    if (compact) {
+      miniPinned = true;
+      await win.setAlwaysOnTop(true);
+      renderToggleStates();
+    } else if (miniPinned) {
+      miniPinned = false;
+      await win.setAlwaysOnTop(false);
+      renderToggleStates();
+    }
+  };
+
+  $<HTMLButtonElement>("#shortcuts-btn").onclick = () => {
+    debug("modal:shortcuts:open");
+    $<HTMLElement>("#shortcuts-modal").classList.remove("hidden");
+    $<HTMLButtonElement>("#shortcuts-close").focus();
+  };
+  $<HTMLButtonElement>("#shortcuts-close").onclick = () => {
+    debug("modal:shortcuts:close");
+    $<HTMLElement>("#shortcuts-modal").classList.add("hidden");
+    $<HTMLButtonElement>("#shortcuts-btn").focus();
+  };
+  $<HTMLButtonElement>("#btn-queue").onclick = () => {
+    queuePanel.classList.toggle("hidden");
+    if (!queuePanel.classList.contains("hidden")) {
+      $<HTMLElement>("#lyrics-panel").classList.add("hidden");
+      lyricsOpen = false;
+    }
+    renderToggleStates();
+  };
+  $<HTMLButtonElement>("#queue-close").onclick = () => queuePanel.classList.add("hidden");
+  $<HTMLButtonElement>("#btn-lyrics").onclick = () => {
+    const panel = $<HTMLElement>("#lyrics-panel");
+    lyricsOpen = panel.classList.contains("hidden");
+    panel.classList.toggle("hidden", !lyricsOpen);
+    queuePanel.classList.add("hidden");
+    if (lyricsOpen && player.current) void loadLyrics(player.current.id);
+    renderToggleStates();
+  };
+  $<HTMLButtonElement>("#lyrics-close").onclick = () => {
+    $<HTMLElement>("#lyrics-panel").classList.add("hidden");
+    lyricsOpen = false;
+  };
+  $<HTMLButtonElement>("#btn-pin").onclick = async () => {
+    pinned = !pinned;
+    await getCurrentWindow().setAlwaysOnTop(pinned);
+    renderToggleStates();
+  };
+  const seekInput = $<HTMLInputElement>("#seek");
+  seekInput.onpointerdown = () => { seeking = true; };
+  seekInput.onpointerup = () => { seeking = false; };
+  seekInput.oninput = (event) => {
+    const ratio = Number((event.target as HTMLInputElement).value) / 1000;
+    if (ratio < lastSeekRatio - 0.005) $<HTMLElement>("#player-line").style.setProperty("--p", "0");
+    lastSeekRatio = ratio;
+    player.seek(ratio);
+  };
+  const seekPreview = $<HTMLElement>("#seek-preview");
+  seekInput.onmousemove = (event) => {
+    const bounds = seekInput.getBoundingClientRect();
+    const ratio = Math.min(1, Math.max(0, (event.clientX - bounds.left) / bounds.width));
+    seekPreview.textContent = formatTime(ratio * (player.audio.duration || 0));
+    seekPreview.style.left = `${event.clientX - bounds.left}px`;
+    seekPreview.hidden = false;
+  };
+  seekInput.onmouseleave = () => { seekPreview.hidden = true; };
+  seekInput.removeAttribute("title");
+  $<HTMLInputElement>("#volume").oninput = (event) =>
+    player.setVolume(Number((event.target as HTMLInputElement).value));
+
+  $<HTMLButtonElement>("#cookies-btn").onclick = openCookies;
+  $<HTMLButtonElement>("#btn-login").onclick = () => void openLoginWindow();
+  $<HTMLButtonElement>("#btn-login-done").onclick = () => void completeLogin();
+  $<HTMLButtonElement>("#cookies-close").onclick = closeCookies;
+  $<HTMLButtonElement>("#cookies-save").onclick = () => void importCookies();
+  $<HTMLButtonElement>("#cookies-clear").onclick = () => {
+    if (!window.confirm("¿Desconectar la cuenta? Se dejará de usar la sesión guardada.")) return;
+    $<HTMLInputElement>("#cookies-path").value = "";
+    void api.setCookies(null);
+    player.setCookiesPath(null);
+    $<HTMLElement>("#account-label").textContent = "Sin iniciar sesión";
+    liked = [];
+    recent = [];
+    playlists = [];
+    likedIds.clear();
+    dislikedIds.clear();
+    closeCookies();
+    renderContent();
+    showToast("Cuenta desconectada", "success");
+  };
+
+  const win = getCurrentWindow();
+  $<HTMLButtonElement>("#win-min").onclick = () => void win.minimize();
+  $<HTMLButtonElement>("#win-max").onclick = () => void win.toggleMaximize();
+  $<HTMLButtonElement>("#win-close").onclick = () => void win.close();
+
+  document.addEventListener("keydown", (event) => {
+    const cookiesModal = $<HTMLElement>("#cookies-modal");
+    const shortcutsModal = $<HTMLElement>("#shortcuts-modal");
+    const statsModal = $<HTMLElement>("#stats-modal");
+    const cookiesOpen = !cookiesModal.classList.contains("hidden");
+    const shortcutsOpen = !shortcutsModal.classList.contains("hidden");
+    const statsOpen = !statsModal.classList.contains("hidden");
+    const contextMenu = $<HTMLElement>("#context-menu");
+    const nexus = $<HTMLElement>(".now-playing");
+    if (!npViewOpen && event.target === nexus && (event.key === "Enter" || event.code === "Space")) {
+      event.preventDefault();
+      openNowPlaying(nexus);
+      return;
+    }
+    if (event.key === "Escape" && npViewOpen) {
+      closeNowPlaying();
+      return;
+    }
+    if (event.key === "Tab" && npViewOpen) {
+      npTabbed = true;
+      trapNpFocus(event);
+      return;
+    }
+    if (npViewOpen) {
+      const target = event.target as HTMLElement;
+      const tag = target.tagName;
+      const isRange = tag === "INPUT" && (target as HTMLInputElement).type === "range";
+      if ((tag === "INPUT" && !isRange) || tag === "TEXTAREA") return;
+      if (event.code === "Space" || event.key === "Enter") {
+        const onButton = Boolean(target.closest("button"));
+        if (!onButton && event.code === "Space") {
+          event.preventDefault();
+          player.toggle();
+        } else if (onButton && !npTabbed) {
+          event.preventDefault();
+          if (event.code === "Space") player.toggle();
+        }
+        return;
+      }
+      return;
+    }
+    if (event.key === "Escape" && !contextMenu.hidden) {
+      contextMenu.hidden = true;
+      return;
+    }
+    if (event.key === "Escape" && statsOpen) {
+      statsModal.classList.add("hidden");
+      $<HTMLButtonElement>("#shortcuts-btn").focus();
+      return;
+    }
+    if (event.key === "Escape" && cookiesOpen) {
+      closeCookies();
+      return;
+    }
+    if (event.key === "Escape" && shortcutsOpen) {
+      shortcutsModal.classList.add("hidden");
+      $<HTMLButtonElement>("#shortcuts-btn").focus();
+      return;
+    }
+    const tag = (event.target as HTMLElement).tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || cookiesOpen || shortcutsOpen || statsOpen) return;
+    if (event.code === "Space") {
+      event.preventDefault();
+      player.toggle();
+    } else if (event.code === "ArrowLeft") {
+      player.audio.currentTime = Math.max(0, player.audio.currentTime - 5);
+    } else if (event.code === "ArrowRight") {
+      player.audio.currentTime += 5;
+    }
+  });
+
+  void listen<string>("media-control", (event) => {
+    if (event.payload === "playpause") player.toggle();
+    else if (event.payload === "next") player.next();
+    else if (event.payload === "prev") player.prev();
+  });
+}
+
+async function start() {
+  showSkeleton("hero");
+  await player.init();
+  void api.updateYtdlp().then((result) => debug("ytdlp:update", result)).catch((error) => debug("ytdlp:error", { error: String(error) }));
+  const rateSelect = $<HTMLSelectElement>("#playback-rate");
+  rateSelect.value = String(player.playbackRateValue);
+  rateSelect.onchange = () => {
+    player.setRate(Number(rateSelect.value));
+    debug("playback:rate", { rate: player.playbackRateValue });
+  };
+  $<HTMLButtonElement>("#btn-stats").onclick = () => {
+    renderStats();
+    $<HTMLElement>("#stats-modal").classList.remove("hidden");
+    $<HTMLButtonElement>("#stats-close").focus();
+  };
+  $<HTMLButtonElement>("#stats-close").onclick = () => {
+    $<HTMLElement>("#stats-modal").classList.add("hidden");
+    $<HTMLButtonElement>("#shortcuts-btn").focus();
+  };
+  $<HTMLButtonElement>("#btn-export").onclick = () => void exportBackup();
+  $<HTMLButtonElement>("#btn-import").onclick = () => void importBackup();
+  $<HTMLButtonElement>("#volume").value = String(player.vol);
+  $<HTMLElement>("#account-label").textContent = player.cookiePath
+    ? "Cuenta conectada"
+    : "Sin iniciar sesión";
+  player.onRecovery = (detail) => debug("stream:recover", detail);
+  player.onChange(renderPlayer);
+  player.onTrackChange((track) => {
+    debug("audio:track-change", { id: track.id });
+    player.addPlay(track);
+    applyGlobalAccent(track);
+    void ensureSuggestions(track);
+  });
+  for (const name of ["play", "pause", "ended", "error"] as const) {
+    player.audio.addEventListener(name, () =>
+      debug(`audio:${name}`, { id: player.current?.id ?? null, error: player.audio.error?.message ?? null }),
+    );
+  }
+  window.addEventListener("error", (event) =>
+    debug("window:error", { message: event.message, source: event.filename, line: event.lineno }),
+  );
+  window.addEventListener("unhandledrejection", (event) =>
+    debug("window:unhandledrejection", { reason: String(event.reason) }),
+  );
+  bindEvents();
+  document.addEventListener("contextmenu", openContextMenu);
+  document.addEventListener("pointerdown", (event) => {
+    const menu = $<HTMLElement>("#context-menu");
+    if (!menu.hidden && !menu.contains(event.target as Node)) menu.hidden = true;
+  }, true);
+  document.addEventListener("click", (event) => {
+    if (event.button !== 0) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  }, true);
+  window.addEventListener("cover-ready", refreshCovers);
+  if ("ResizeObserver" in window) {
+    const observer = new ResizeObserver(() => {
+      window.clearTimeout(waveResizeTimer);
+      waveResizeTimer = window.setTimeout(() => {
+        if (player.current) paintWave($<HTMLElement>("#player-line"), player.current.id);
+        if (npViewOpen && player.current) paintWave($<HTMLElement>("#np-wave"), player.current.id);
+        if (npViewOpen && lyricsSynced && lyricLines.length) {
+          cacheLyricOffsets();
+          applyLyricTransform(true);
+        }
+      }, 120);
+    });
+    observer.observe($<HTMLElement>("#player-line"));
+    observer.observe($<HTMLElement>("#np-wave"));
+    observer.observe($<HTMLElement>("#np-lyrics"));
+  }
+  const syncHidden = async () => {
+    const minimized = await getCurrentWindow().isMinimized();
+    document.body.classList.toggle("app-hidden", minimized || document.hidden);
+  };
+  document.addEventListener("visibilitychange", () => void syncHidden());
+  void getCurrentWindow().onFocusChanged(() => void syncHidden());
+  void getCurrentWindow().onResized(() => void syncHidden());
+  document.addEventListener("pointerdown", (event) => {
+    lastPointer = { x: event.clientX, y: event.clientY, at: Date.now() };
+  }, true);
+  const onCoverSettled = (event: Event) => {
+    const image = event.target as HTMLImageElement;
+    if (!(image instanceof HTMLImageElement) || !image.classList.contains("cover")) return;
+    image.classList.remove("cover-loading");
+    if (event.type === "error") image.parentElement?.classList.add("cover--fallback");
+  };
+  document.addEventListener("load", onCoverSettled, true);
+  document.addEventListener("error", onCoverSettled, true);
+  if (player.cookiePath) {
+    await Promise.all([loadHome(), loadLibrary()]);
+  }
+  renderContent();
+  renderPlayer();
+  refreshLikeBadges();
+  applyGlobalAccent(player.current ?? undefined);
+}
+
+void start();

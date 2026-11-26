@@ -1,0 +1,440 @@
+"""Puente Python para yt-music-player.
+
+Comandos:
+  search <query> [cookies_path]     -> JSON array de canciones
+  stream <video_id> [cookies_path]  -> JSON {"url": "..."}
+  playlists [cookies_path]          -> JSON array de playlists de la biblioteca
+  playlist <id> [cookies_path]      -> JSON array de canciones de una playlist
+  history [cookies_path]            -> JSON array de escuchadas recientemente
+  liked [cookies_path]              -> JSON array de Me gusta
+  lyrics <video_id> [cookies_path]  -> JSON {"lyrics": ..., "source": ..., "synced": ...}
+  rate <video_id> <like|dislike|remove> [cookies_path] -> JSON {"ok": true}
+  update [force]                    -> JSON {"updated": bool, "version": "..."}
+  login <cookies_output_path>       -> (legado) abre Chrome y guarda cookies
+"""
+
+import json
+import os
+import subprocess
+import sys
+import time
+
+
+def _client(cookies):
+    from ytmusicapi import YTMusic
+    if not cookies:
+        return YTMusic()
+
+    # ytmusicapi necesita un JSON de cabeceras; las cookies de la app se guardan
+    # en formato Netscape (que yt-dlp sí entiende). Lo convertimos una sola vez.
+    auth_json = cookies + ".auth.json"
+    if not os.path.exists(auth_json) or os.path.getmtime(auth_json) < os.path.getmtime(cookies):
+        from ytmusicapi.auth.browser import setup_browser
+        pairs = []
+        with open(cookies, encoding="utf-8") as handle:
+            for line in handle:
+                if not line.strip() or line.startswith("#"):
+                    continue
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) >= 7:
+                    pairs.append(parts[5] + "=" + parts[6])
+        if not pairs:
+            raise RuntimeError("El archivo de cookies está vacío")
+        import hashlib
+        import time
+        sapisid = next(
+            (item.split("=", 1)[1] for item in pairs if item.startswith("SAPISID=")),
+            "",
+        )
+        timestamp = int(time.time())
+        digest = hashlib.sha1(
+            f"{timestamp} {sapisid} https://music.youtube.com".encode()
+        ).hexdigest()
+        headers_raw = (
+            "cookie: " + "; ".join(pairs) + "\n"
+            "x-goog-authuser: 0\n"
+            "origin: https://music.youtube.com\n"
+            f"authorization: SAPISIDHASH {timestamp}_{digest}\n"
+        )
+        setup_browser(filepath=auth_json, headers_raw=headers_raw)
+    return YTMusic(auth_json)
+
+
+def _track(item):
+    video_id = item.get("videoId")
+    if not video_id:
+        return None
+    artists = item.get("artists") or []
+    artist = ", ".join(
+        a.get("name", "") for a in artists if a.get("name")
+    ) or item.get("uploader") or "Desconocido"
+    thumb = "https://i.ytimg.com/vi/" + video_id + "/hqdefault.jpg"
+    album = item.get("album") or {}
+    album_name = album.get("name") if isinstance(album, dict) else album
+    album_id = album.get("browseId") if isinstance(album, dict) else item.get("albumId")
+    artist_id = item.get("browseId") if item.get("resultType") == "artist" else None
+    if not artist_id:
+        for a in artists:
+            if isinstance(a, dict) and a.get("id"):
+                artist_id = a["id"]
+                break
+    return {
+        "id": video_id,
+        "title": item.get("title", ""),
+        "artist": artist,
+        "duration": item.get("duration") or "0:00",
+        "thumbnail": thumb,
+        "album": album_name,
+        "artistId": artist_id,
+        "albumId": album_id,
+    }
+
+
+def _tracks(items):
+    out = []
+    for item in items or []:
+        track = _track(item)
+        if track:
+            out.append(track)
+    return out
+
+
+def search(query, cookies):
+    return _tracks(_client(cookies).search(query, filter="songs", limit=20))
+
+
+def _resolve_stream(video_id, cookies, selector):
+    cmd = [sys.executable, "-m", "yt_dlp"]
+    if cookies:
+        cmd += ["--cookies", cookies]
+    cmd += [
+        "-f", selector,
+        "-g", "--no-warnings",
+        "https://www.youtube.com/watch?v=" + video_id,
+    ]
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+    proc = subprocess.run(cmd, capture_output=True, text=True, creationflags=flags)
+    return next((line for line in proc.stdout.splitlines() if line.startswith("http")), "")
+
+
+UPDATE_MARKER = os.path.join(os.path.expanduser("~"), ".ytmusicme", "ytdlp-check")
+UPDATE_INTERVAL = 7 * 24 * 3600
+_updated_once = False
+
+
+def _version():
+    try:
+        import yt_dlp
+        return getattr(yt_dlp.version, "__version__", "desconocida")
+    except Exception:
+        return "desconocida"
+
+
+def update_ytdlp(force=False):
+    """Actualiza yt-dlp como máximo una vez por semana (o una vez por sesión si falla un stream)."""
+    global _updated_once
+    now = time.time()
+    if not force and os.path.exists(UPDATE_MARKER):
+        if now - os.path.getmtime(UPDATE_MARKER) < UPDATE_INTERVAL:
+            return {"updated": False, "version": _version()}
+    if force and _updated_once:
+        return {"updated": False, "version": _version()}
+    _updated_once = True
+    try:
+        os.makedirs(os.path.dirname(UPDATE_MARKER), exist_ok=True)
+        proc = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "-q", "-U", "yt-dlp"],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
+        )
+        if proc.returncode != 0:
+            return {"updated": False, "version": _version(), "error": (proc.stderr or "")[-300:]}
+        with open(UPDATE_MARKER, "w", encoding="utf-8") as handle:
+            handle.write(str(now))
+        return {"updated": True, "version": _version()}
+    except Exception as exc:
+        return {"updated": False, "version": _version(), "error": str(exc)[:300]}
+
+
+def _stream_once(video_id, cookies):
+    errors = []
+    for use_cookies in [False, True] if cookies else [False]:
+        for selector in ["bestaudio[ext=m4a]/bestaudio", "bestaudio", "best[acodec!=none]/best", "best"]:
+            url = _resolve_stream(video_id, cookies if use_cookies else None, selector)
+            if url:
+                return url, errors
+            errors.append(f"cookies={use_cookies}, formato={selector}")
+    return None, errors
+
+
+def stream(video_id, cookies):
+    # Con cookies, YouTube suele devolver una respuesta sin formatos de audio
+    # para vídeos públicos. Probamos primero sin cookies y luego con ellas.
+    url, errors = _stream_once(video_id, cookies)
+    if url:
+        return {"url": url}
+    # YouTube cambia el formato con frecuencia: actualizamos una vez por sesión
+    # y repetimos la resolución antes de rendirnos.
+    update_ytdlp(force=True)
+    url, errors = _stream_once(video_id, cookies)
+    if url:
+        return {"url": url}
+    raise RuntimeError("No se pudo resolver el audio.Intentos: " + ", ".join(errors[-2:]))
+
+
+def _thumb(item):
+    thumbs = item.get("thumbnails") or []
+    return thumbs[-1].get("url", "") if thumbs else ""
+
+
+def artist_page(browse_id, cookies):
+    data = _client(cookies).get_artist(browse_id)
+    popular = _tracks((data.get("songs") or {}).get("results") or [])
+    albums = []
+    for album in (data.get("albums") or {}).get("results") or []:
+        if album.get("browseId"):
+            albums.append({
+                "title": album.get("title", ""),
+                "browseId": album["browseId"],
+                "year": album.get("year"),
+                "thumbnail": _thumb(album),
+            })
+    return {
+        "kind": "artist",
+        "name": data.get("name", ""),
+        "thumbnail": _thumb(data),
+        "subscribers": data.get("subscribers"),
+        "popular": popular,
+        "albums": albums,
+    }
+
+
+def album_page(browse_id, cookies):
+    data = _client(cookies).get_album(browse_id)
+    artists = ", ".join(
+        a.get("name", "") for a in (data.get("artists") or []) if a.get("name")
+    )
+    tracks = _tracks(data.get("tracks") or [])
+    for track in tracks:
+        track["albumId"] = browse_id
+    return {
+        "kind": "album",
+        "name": data.get("title", ""),
+        "artist": artists,
+        "year": data.get("year"),
+        "thumbnail": _thumb(data),
+        "tracks": tracks,
+    }
+
+
+def playlists(cookies):
+    if not cookies:
+        return []
+    items = _client(cookies).get_library_playlists(limit=30)
+    return [
+        {"id": p.get("playlistId"), "title": p.get("title", ""), "count": p.get("count", 0)}
+        for p in items if p.get("playlistId")
+    ]
+
+
+def playlist(playlist_id, cookies):
+    return _tracks(_client(cookies).get_playlist(playlist_id, limit=100).get("tracks", []))
+
+
+def history(cookies):
+    # El historial se guarda localmente en state.json (no expuesto por la API).
+    return []
+
+
+def _duration(value):
+    if isinstance(value, (int, float)):
+        return f"{int(value) // 60}:{int(value) % 60:02d}"
+    return str(value or "0:00")
+
+
+def liked(cookies):
+    if not cookies:
+        return []
+    # ytmusicapi no acepta cookies Netscape, pero yt-dlp sí y puede leer "LM".
+    cmd = [sys.executable, "-m", "yt_dlp", "--cookies", cookies,
+           "--flat-playlist", "--dump-json", "--playlist-end", "100",
+           "--no-warnings", "https://music.youtube.com/playlist?list=LM"]
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+    proc = subprocess.run(cmd, capture_output=True, text=True, creationflags=flags)
+    tracks = []
+    for line in proc.stdout.splitlines():
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        video_id = item.get("id") or item.get("videoId")
+        if not video_id:
+            continue
+        tracks.append({
+            "id": video_id,
+            "title": item.get("title", ""),
+            "artist": item.get("channel") or item.get("uploader") or "Desconocido",
+            "duration": _duration(item.get("duration")),
+            "thumbnail": "https://i.ytimg.com/vi/" + video_id + "/hqdefault.jpg",
+            "album": item.get("album"),
+        })
+    return tracks
+
+
+def lyrics(video_id, cookies):
+    yt = _client(cookies)
+    watch = yt.get_watch_playlist(video_id)
+    browse_id = watch.get("lyrics")
+    if not browse_id:
+        return {"lines": [], "synced": False, "source": None}
+    data = yt.get_lyrics(browse_id, timestamps=True) or {}
+    raw = data.get("lyrics")
+    lines = []
+    if data.get("hasTimestamps") and isinstance(raw, list):
+        for item in raw:
+            start = getattr(item, "start_time", 0) or (item.get("start_time", 0) if isinstance(item, dict) else 0)
+            text = getattr(item, "text", "") or (item.get("text", "") if isinstance(item, dict) else "")
+            lines.append({"time": round(int(start) / 1000, 2), "text": text})
+    elif isinstance(raw, str):
+        lines = [{"time": -1, "text": line} for line in raw.split("\n")]
+    return {"lines": lines, "synced": bool(data.get("hasTimestamps")), "source": data.get("source")}
+
+
+def rate(video_id, rating, cookies):
+    if not cookies:
+        raise RuntimeError("Inicia sesión para valorar canciones")
+    values = {"like": "LIKE", "dislike": "DISLIKE", "remove": "INDIFFERENT"}
+    _client(cookies).rate_song(video_id, values.get(rating, "INDIFFERENT"))
+    return {"ok": True}
+
+
+def suggestions(video_id, cookies):
+    """Canciones sugeridas a partir de la reproducing (watch playlist)."""
+    data = _client(cookies).get_watch_playlist(video_id, limit=20) or {}
+    out = []
+    for item in data.get("tracks", []):
+        track = _track(item)
+        if track:
+            out.append(track)
+    return out
+
+
+def auth_header(cookies):
+    """SAPISIDHASH para las peticiones autenticadas del WebView."""
+    if not cookies:
+        return {"authorization": ""}
+    sid = ""
+    with open(cookies, encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip() or line.startswith("#"):
+                continue
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) >= 7 and parts[5] == "SAPISID" and "youtube" in parts[0]:
+                sid = parts[6]
+                break
+    if not sid:
+        return {"authorization": ""}
+    import hashlib
+    import time
+    timestamp = str(round(time.time()))
+    digest = hashlib.sha1(
+        f"{timestamp} {sid} https://music.youtube.com".encode()
+    ).hexdigest()
+    return {"authorization": f"SAPISIDHASH {timestamp}_{digest}"}
+
+
+def login(output_path):
+    """Abre Chrome para que el usuario inicie sesión y exporta las cookies."""
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(channel="chrome", headless=False)
+        context = browser.new_context()
+        page = context.new_page()
+        page.goto("https://music.youtube.com", wait_until="domcontentloaded", timeout=30000)
+
+        deadline = time.time() + 300
+        authenticated = False
+        while time.time() < deadline:
+            cookies = context.cookies()
+            names = {c["name"] for c in cookies if "youtube.com" in c.get("domain", "")}
+            if {"SID", "HSID"}.issubset(names):
+                authenticated = True
+                break
+            time.sleep(2)
+
+        if not authenticated:
+            browser.close()
+            raise RuntimeError("Tiempo de espera agotado esperando el inicio de sesión")
+
+        lines = [
+            "# Netscape HTTP Cookie File",
+            "# Generado por yt-music-player. No editar.",
+            "",
+        ]
+        for c in context.cookies():
+            domain = c.get("domain", "")
+            if "youtube.com" not in domain and "google.com" not in domain:
+                continue
+            expiry = c.get("expires") or 0
+            expiry = int(expiry) if expiry > 0 else 0
+            flag = "TRUE" if domain.startswith(".") else "FALSE"
+            secure = "TRUE" if c.get("secure") else "FALSE"
+            lines.append("\t".join([
+                domain, flag, c.get("path", "/"), secure,
+                str(expiry), c["name"], c["value"],
+            ]))
+
+        with open(output_path, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+        browser.close()
+        return {"ok": True, "path": output_path}
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(json.dumps({"error": "faltan argumentos"}))
+        return
+    command = sys.argv[1]
+    args = sys.argv[2:]
+    cookies = next((a for a in args if a.endswith(".txt") and os.path.exists(a)), None)
+    try:
+        if command == "search":
+            result = search(args[0], cookies)
+        elif command == "stream":
+            result = stream(args[0], cookies)
+        elif command == "update":
+            result = update_ytdlp(force=bool(args and args[0] == "force"))
+        elif command == "artist":
+            result = artist_page(args[0], cookies)
+        elif command == "album":
+            result = album_page(args[0], cookies)
+        elif command == "playlists":
+            result = playlists(cookies)
+        elif command == "playlist":
+            result = playlist(args[0], cookies)
+        elif command == "history":
+            result = history(cookies)
+        elif command == "liked":
+            result = liked(cookies)
+        elif command == "lyrics":
+            result = lyrics(args[0], cookies)
+        elif command == "rate":
+            result = rate(args[0], args[1], cookies)
+        elif command == "suggestions":
+            result = suggestions(args[0], cookies)
+        elif command == "auth":
+            result = auth_header(cookies)
+        elif command == "login":
+            result = login(args[0])
+        else:
+            result = {"error": "comando desconocido"}
+    except Exception as exc:  # noqa: BLE001 - el mensaje se muestra en la UI
+        result = {"error": str(exc)[:400]}
+    print(json.dumps(result, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

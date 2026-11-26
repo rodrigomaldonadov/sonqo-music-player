@@ -1,0 +1,36 @@
+import { invoke } from "@tauri-apps/api/core";
+import type { Lyrics, PersistedState, Playlist, Track } from "./types";
+
+export const api = {
+  search: (query: string) => invoke<Track[]>("search", { query }),
+  resolveStream: (id: string) => invoke<string>("resolve_stream", { id }),
+  updateYtdlp: (force = false) => invoke<{ updated: boolean; version: string; error?: string }>("update_ytdlp", { force }),
+  backupExport: (path: string, json: string) => invoke("backup_export", { path, json }),
+  backupImport: (path: string) => invoke<string>("backup_import", { path }),
+  artistPage: (browseId: string) => invoke<unknown>("artist_page", { browseId }),
+  albumPage: (browseId: string) => invoke<unknown>("album_page", { browseId }),
+  getState: () => invoke<PersistedState>("get_state"),
+  saveState: (state: PersistedState) => invoke("save_state", { state }),
+  setCookies: (path: string | null) => invoke("set_cookies", { path }),
+  playlists: () => invoke<Playlist[]>("playlists"),
+  playlistTracks: (id: string) => invoke<Track[]>("playlist_tracks", { id }),
+  history: () => invoke<Track[]>("history"),
+  liked: () => invoke<Track[]>("liked"),
+  lyrics: (id: string) => invoke<Lyrics>("lyrics", { id }),
+  rateTrack: (id: string, rating: "like" | "dislike" | "remove") =>
+    invoke<string>("account_action", { action: rating, videoId: id }).then((raw) => {
+      const result = JSON.parse(raw) as { error?: string };
+      if (result.error) throw new Error(result.error);
+      return result;
+    }),
+  suggestions: (id: string) => invoke<Track[]>("suggestions", { id }),
+  accountPlaylists: () =>
+    invoke<string>("account_action", { action: "playlists" }).then((raw) => {
+      const result = JSON.parse(raw) as { error?: string } | Playlist[];
+      if (!Array.isArray(result)) throw new Error(result.error ?? "No se pudieron cargar las playlists");
+      return result;
+    }),
+  openLogin: () => invoke("open_login"),
+  closeLogin: () => invoke("close_login"),
+  finishLogin: () => invoke<boolean>("finish_login"),
+};
