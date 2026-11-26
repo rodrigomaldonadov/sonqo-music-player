@@ -333,7 +333,10 @@ app.innerHTML = `
           <div class="np-view__meta">
             <span class="np-view__greeting">Reproduciendo ahora</span>
             <h1 class="np-view__title" id="np-view-title"></h1>
-            <button class="np-view__artist" id="np-view-artist" type="button" aria-label="Ir al artista"></button>
+            <div class="np-view__songline">
+              <button class="np-view__artist" id="np-view-artist" type="button" aria-label="Ir al artista"></button>
+              <button class="np-ctrl" data-np-action="like" aria-label="Me gusta">${icon("Heart", 16)}</button>
+            </div>
           </div>
           <div class="np-view__wave-wrap">
             <div class="wave-strip np-view__wave" id="np-wave" aria-hidden="true">
@@ -351,7 +354,6 @@ app.innerHTML = `
             <button class="np-play" data-np-action="play" aria-label="Reproducir">${icon("Play", 20)}</button>
             <button class="np-ctrl" data-np-action="next" aria-label="Siguiente">${icon("SkipForward", 18)}</button>
             <button class="np-ctrl" data-np-action="repeat" aria-label="Repetir">${icon("Repeat", 16)}</button>
-            <button class="np-ctrl" data-np-action="like" aria-label="Me gusta">${icon("Heart", 16)}</button>
             <div class="np-view__volume"><span>${icon("Volume2", 16)}</span><input type="range" id="np-volume" min="0" max="1" step="0.01" aria-label="Volumen" /></div>
             <button class="np-ctrl" data-np-action="queue" aria-label="Cola de reproducción">${icon("ListMusic", 16)}</button>
           </div>
@@ -2650,4 +2652,12 @@ async function start() {
   applyGlobalAccent(player.current ?? undefined);
 }
 
-void start();
+async function waitForTauri() {
+  const internals = () => (window as Window & { __TAURI_INTERNALS__?: { invoke?: unknown } }).__TAURI_INTERNALS__;
+  while (!internals()?.invoke) await new Promise((resolve) => window.setTimeout(resolve, 25));
+}
+
+void (async () => {
+  await waitForTauri();
+  await start();
+})();
