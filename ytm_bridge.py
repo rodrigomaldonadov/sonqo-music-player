@@ -9,7 +9,7 @@ Comandos:
   liked [cookies_path]              -> JSON array de Me gusta
   lyrics <video_id> [cookies_path]  -> JSON {"lyrics": ..., "source": ..., "synced": ...}
   loudness <video_id> [cookies_path] -> JSON {"loudnessLkfs": number|null}
-  transition <video_id> [cookies_path] -> JSON {"crossfadeMs": 3000|6000|9000, "transitionAt": number, "duration": number}
+  transition <video_id> [cookies_path] -> JSON {"crossfadeMs": 3000|6000|9000, "transitionAt": number, "startAt": number, "duration": number}
   rate <video_id> <like|dislike|remove> [cookies_path] -> JSON {"ok": true}
   update [force]                    -> JSON {"updated": bool, "version": "..."}
   login <cookies_output_path>       -> (legado) abre Chrome y guarda cookies
@@ -326,11 +326,57 @@ def _percentile(values, ratio):
     return ordered[min(len(ordered) - 1, max(0, int(len(ordered) * ratio)))]
 
 
-def transition(video_id, cookies):
-    """Analiza solo los últimos segundos del stream para ubicar el outro.
+def _pcm_rms(ffmpeg, url, start, length, sample_rate=8000, window_seconds=0.25):
+    """Decodifica un fragmento en memoria y devuelve su energía por ventana."""
+    window_samples = int(sample_rate * window_seconds)
+    cmd = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel", "error",
+        "-nostdin",
+        "-ss", f"{start:.3f}",
+        "-i", url,
+        "-t", f"{length:.3f}",
+        "-vn",
+        "-ac", "1",
+        "-ar", str(sample_rate),
+        "-f", "s16le",
+        "-acodec", "pcm_s16le",
+        "pipe:1",
+    ]
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+    proc = subprocess.run(cmd, capture_output=True, timeout=35, creationflags=flags)
+    if proc.returncode != 0 or len(proc.stdout) < window_samples:
+        return []
+    samples = array.array("h")
+    samples.frombytes(proc.stdout[: len(proc.stdout) - len(proc.stdout) % 2])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return [
+        math.sqrt(sum(value * value for value in samples[offset : offset + window_samples]) / window_samples) / 32768.0
+        for offset in range(0, len(samples) - window_samples + 1, window_samples)
+    ]
 
-    No escribe archivos de audio: FFmpeg devuelve PCM por stdout y se descarta
-    después de medir energía. Si el análisis falla, devuelve una mezcla segura.
+
+def _intro_start(rms, duration, window_seconds=0.25):
+    """Devuelve el primer bloque musical sostenido, sin saltar más de 20 s."""
+    if len(rms) < 12:
+        return 0.0
+    noise = _percentile(rms[: min(len(rms), 12)], 0.2)
+    active = _percentile(rms, 0.75)
+    threshold = max(0.003, noise * 1.8, active * 0.28)
+    max_index = min(len(rms) - 8, int(20 / window_seconds))
+    for index in range(max_index + 1):
+        if all(value >= threshold for value in rms[index : index + 8]):
+            return round(max(0.0, index * window_seconds - 0.25), 2)
+    return 0.0
+
+
+def transition(video_id, cookies):
+    """Analiza entrada y outro sin escribir archivos de audio.
+
+    FFmpeg devuelve PCM por stdout y se descarta después de medir energía.
+    Si el análisis falla, devuelve una mezcla segura desde el segundo cero.
     """
     data = _client(cookies).get_song(video_id)
     details = data.get("videoDetails") or {}
@@ -344,6 +390,7 @@ def transition(video_id, cookies):
         "crossfadeMs": fallback_ms,
         "transitionAt": round(max(0, duration - fallback_ms / 1000), 2),
         "duration": duration,
+        "startAt": 0.0,
         "analyzed": False,
         "outroStart": None,
     }
@@ -352,39 +399,15 @@ def transition(video_id, cookies):
     try:
         import imageio_ffmpeg
 
+        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
         url = stream(video_id, cookies)["url"]
+        head = min(24.0, float(duration))
+        start_at = _intro_start(_pcm_rms(ffmpeg, url, 0.0, head), duration)
         tail = min(20.0, float(duration))
         start = max(0.0, duration - tail)
-        sample_rate = 8000
-        window_samples = int(sample_rate * 0.25)
-        cmd = [
-            imageio_ffmpeg.get_ffmpeg_exe(),
-            "-hide_banner",
-            "-loglevel", "error",
-            "-nostdin",
-            "-ss", f"{start:.3f}",
-            "-i", url,
-            "-t", f"{tail:.3f}",
-            "-vn",
-            "-ac", "1",
-            "-ar", str(sample_rate),
-            "-f", "s16le",
-            "-acodec", "pcm_s16le",
-            "pipe:1",
-        ]
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
-        proc = subprocess.run(cmd, capture_output=True, timeout=35, creationflags=flags)
-        if proc.returncode != 0 or len(proc.stdout) < window_samples * 8:
-            return fallback
-        samples = array.array("h")
-        samples.frombytes(proc.stdout[: len(proc.stdout) - len(proc.stdout) % 2])
-        if sys.byteorder != "little":
-            samples.byteswap()
-        rms = []
-        for offset in range(0, len(samples) - window_samples + 1, window_samples):
-            chunk = samples[offset : offset + window_samples]
-            rms.append(math.sqrt(sum(value * value for value in chunk) / len(chunk)) / 32768.0)
+        rms = _pcm_rms(ffmpeg, url, start, tail)
         if len(rms) < 16:
+            fallback["startAt"] = start_at
             return fallback
         active = median(rms[: max(4, len(rms) // 2)])
         noise = _percentile(rms, 0.1)
@@ -407,6 +430,7 @@ def transition(video_id, cookies):
         return {
             "crossfadeMs": crossfade_ms,
             "transitionAt": round(max(0, min(duration - 0.5, transition_at)), 2),
+            "startAt": start_at,
             "duration": duration,
             "analyzed": True,
             "outroStart": round(outro_start, 2) if outro_start is not None else None,

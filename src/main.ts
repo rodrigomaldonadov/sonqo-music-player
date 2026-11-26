@@ -321,9 +321,9 @@ function renderDj() {
   setText($("#dj-crossfade-status"), player.crossfadeSetting !== "auto"
     ? `Mezcla fija: ${player.crossfade / 1000} s`
     : player.isAnalyzingTransition
-      ? "Analizando el final de la canción…"
+      ? "Analizando entrada y final de la canción…"
       : plan
-        ? `Mezcla automática: ${plan.crossfadeMs / 1000} s · cambio a ${formatTime(plan.transitionAt)}`
+        ? `Mezcla: ${plan.crossfadeMs / 1000} s · cambio a ${formatTime(plan.transitionAt)}${plan.startAt ? ` · entrada a ${formatTime(plan.startAt)}` : ""}`
         : "Mezcla automática: 6 s");
 }
 

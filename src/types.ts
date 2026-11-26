@@ -23,6 +23,7 @@ export interface StreamCacheEntry {
 export interface TransitionPlan {
   crossfadeMs: number;
   transitionAt: number;
+  startAt?: number;
   duration: number;
   analyzed: boolean;
   outroStart?: number | null;

@@ -2,15 +2,16 @@ import { api } from "./api";
 import type { ListeningStats, PersistedState, StreamCacheEntry, Track, TransitionPlan } from "./types";
 
 type Listener = () => void;
-const TRANSITION_STORAGE_KEY = "ytm.transitionPlans.v1";
+const TRANSITION_STORAGE_KEY = "ytm.transitionPlans.v2";
 
 function isTransitionPlan(value: unknown): value is TransitionPlan {
   if (!value || typeof value !== "object") return false;
   const plan = value as Partial<TransitionPlan>;
   return [3000, 6000, 9000].includes(plan.crossfadeMs ?? 0) &&
     typeof plan.transitionAt === "number" && Number.isFinite(plan.transitionAt) && plan.transitionAt >= 0 &&
+    (plan.startAt === undefined || (typeof plan.startAt === "number" && Number.isFinite(plan.startAt) && plan.startAt >= 0)) &&
     typeof plan.duration === "number" && Number.isFinite(plan.duration) && plan.duration > 0 &&
-    plan.transitionAt <= plan.duration;
+    plan.transitionAt <= plan.duration && (plan.startAt === undefined || plan.startAt < plan.duration);
 }
 
 function loadTransitionPlans(): Map<string, TransitionPlan> {
@@ -267,6 +268,68 @@ export class Player {
       this.transitionArmed = true;
       void this.next(true);
     }
+  }
+
+  private waitForAudioEvent(element: HTMLAudioElement, name: string, timeout: number): Promise<boolean> {
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer = 0;
+      const finish = (ready: boolean) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        element.removeEventListener(name, readyListener);
+        element.removeEventListener("error", errorListener);
+        resolve(ready);
+      };
+      const readyListener = () => finish(true);
+      const errorListener = () => finish(false);
+      element.addEventListener(name, readyListener, { once: true });
+      element.addEventListener("error", errorListener, { once: true });
+      timer = window.setTimeout(() => finish(false), timeout);
+    });
+  }
+
+  private async createOutgoingClone(seq: number): Promise<HTMLAudioElement | null> {
+    const source = this.audio;
+    const clone = new Audio(source.src);
+    clone.preload = "auto";
+    clone.volume = 0;
+    clone.playbackRate = this.rate;
+    this.outgoing?.pause();
+    this.outgoing = clone;
+    clone.load();
+    const metadataReady = await this.waitForAudioEvent(clone, "loadedmetadata", 1200);
+    if (seq !== this.playSeq || (!metadataReady && clone.readyState < 1)) {
+      clone.pause();
+      if (this.outgoing === clone) this.outgoing = null;
+      return null;
+    }
+    const targetTime = Number.isFinite(clone.duration)
+      ? Math.min(source.currentTime, Math.max(0, clone.duration - 0.1))
+      : source.currentTime;
+    const needsSeek = Math.abs(clone.currentTime - targetTime) > 0.03;
+    clone.currentTime = targetTime;
+    if (needsSeek) {
+      await this.waitForAudioEvent(clone, "seeked", 800);
+    }
+    try {
+      await clone.play();
+    } catch {
+      clone.pause();
+      if (this.outgoing === clone) this.outgoing = null;
+      return null;
+    }
+    if (seq !== this.playSeq || clone.error) {
+      clone.pause();
+      if (this.outgoing === clone) this.outgoing = null;
+      return null;
+    }
+    const handoffVolume = source.volume;
+    source.pause();
+    source.volume = 0;
+    clone.volume = handoffVolume;
+    return clone;
   }
 
   private fade(element: HTMLAudioElement, from: number, to: number, duration: number, done?: () => void) {
@@ -535,16 +598,11 @@ export class Player {
     const fadeMs = this.crossfade;
     let previous: HTMLAudioElement | null = null;
     if (wasPlaying && fadeMs > 0) {
-      previous = new Audio(this.audio.src);
-      previous.currentTime = this.audio.currentTime;
-      previous.volume = this.audio.volume;
-      previous.playbackRate = this.rate;
-      this.outgoing?.pause();
-      this.outgoing = previous;
-      void previous.play().catch(() => undefined);
-      // El original debe callar en cuanto nace el clon, o se escucha doble.
-      this.audio.pause();
-      this.audio.volume = 0;
+      previous = await this.createOutgoingClone(seq);
+      if (seq !== this.playSeq) {
+        previous?.pause();
+        return;
+      }
     } else {
       this.outgoing?.pause();
       this.outgoing = null;
@@ -591,7 +649,14 @@ export class Player {
         return;
       }
       this.audio.src = url;
-      this.audio.currentTime = 0;
+      const startAt = this.currentTransition?.startAt ?? 0;
+      if (startAt > 0 && this.audio.readyState < 1) {
+        await this.waitForAudioEvent(this.audio, "loadedmetadata", 1200);
+        if (seq !== this.playSeq) return;
+      }
+      if (startAt > 0 && Number.isFinite(this.audio.duration) && this.audio.duration > 0.5) {
+        this.audio.currentTime = Math.min(startAt, this.audio.duration - 0.25);
+      }
       const targetVolume = this.targetVolume();
       this.audio.volume = previous ? 0 : targetVolume;
       await this.audio.play();
@@ -633,7 +698,7 @@ export class Player {
   next(auto = false) {
     if (!this.queue.length) return;
     if (auto && this.repeat === "one") {
-      this.audio.currentTime = 0;
+      this.audio.currentTime = this.currentTransition?.startAt ?? 0;
       void this.audio.play();
       return;
     }
@@ -652,7 +717,7 @@ export class Player {
 
   prev() {
     if (this.audio.currentTime > 3) {
-      this.audio.currentTime = 0;
+      this.audio.currentTime = this.currentTransition?.startAt ?? 0;
       return;
     }
     if (this.queue.length) void this.playAt((this.index - 1 + this.queue.length) % this.queue.length);
