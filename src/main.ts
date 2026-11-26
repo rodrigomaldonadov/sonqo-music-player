@@ -315,6 +315,7 @@ let npDragging = false;
 let lastDragSeek = 0;
 let npAnim: Animation | null = null;
 let lastNpTrackId = "";
+let lastLoggedPlayerError = "";
 let waveResizeTimer = 0;
 let detailPage: DetailPage | null = null;
 let detailFrom: View = "home";
@@ -2192,6 +2193,11 @@ function renderPlayer() {
   renderTransport();
   if (!$("#dj-modal").classList.contains("hidden")) renderDj();
   renderProgress();
+  const playerError = player.lastError;
+  if (playerError && playerError !== lastLoggedPlayerError) {
+    debug("player:error", { id: player.current?.id ?? null, error: playerError });
+  }
+  lastLoggedPlayerError = playerError ?? "";
   updateLyricsHighlight();
   refreshLikeBadges();
 }
@@ -3412,7 +3418,11 @@ async function start() {
   });
   for (const name of ["play", "pause", "ended", "error"] as const) {
     player.audio.addEventListener(name, () =>
-      debug(`audio:${name}`, { id: player.current?.id ?? null, error: player.audio.error?.message ?? null }),
+      debug(`audio:${name}`, {
+        id: player.current?.id ?? null,
+        error: player.audio.error?.message ?? null,
+        code: player.audio.error?.code ?? null,
+      }),
     );
   }
   window.addEventListener("error", (event) =>
