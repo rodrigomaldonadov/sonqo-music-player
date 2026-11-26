@@ -812,9 +812,10 @@ kbd {
 .queue-row { position: relative; overflow: hidden; display: flex; align-items: center; gap: var(--s3); padding: var(--s2); border-radius: var(--radius-md); cursor: pointer; }
 .queue-row:hover { background: var(--glass); }
 .queue-row--active { background: var(--accent-soft); box-shadow: inset 2px 0 0 var(--accent); }
-.queue-row img { width: 42px; height: 42px; border-radius: 8px; object-fit: cover; }
+.queue-row img { width: 42px; height: 42px; flex-shrink: 0; border-radius: 8px; object-fit: cover; }
+.queue-row__meta { flex: 1; min-width: 0; }
 .queue-row__title { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.queue-row__sub { font-size: 10px; color: var(--muted); }
+.queue-row__sub { font-size: 10px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lyrics-panel__body { overflow-y: auto; padding: var(--s5) var(--s6); flex: 1; }
 .lyrics-empty { color: var(--muted); font-size: 12px; text-align: center; margin-top: var(--s7); }
 .lyric-line { color: #6f6f79; font-size: 15px; line-height: 1.6; padding: 5px 0; transition: color .2s, transform .2s; }

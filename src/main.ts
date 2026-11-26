@@ -1475,7 +1475,7 @@ function renderQueue() {
       (track, index) => `
       <div class="queue-row ${index === player.currentIndex ? "queue-row--active" : ""}" data-q="${index}" draggable="true" data-order="${index}">
         <img ${coverAttrs(track, 42)} alt="" loading="lazy" />
-        <div>
+        <div class="queue-row__meta">
           <div class="queue-row__title">${escapeHtml(track.title)}</div>
           <div class="queue-row__sub">${escapeHtml(track.artist)}</div>
         </div>
