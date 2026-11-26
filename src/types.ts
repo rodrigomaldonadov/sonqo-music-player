@@ -28,6 +28,7 @@ export interface PersistedState {
   recent?: Track[];
   streamCache?: Record<string, StreamCacheEntry>;
   playbackRate?: number | null;
+  normalizationLufs?: number | null;
   listeningStats?: ListeningStats | null;
 }
 

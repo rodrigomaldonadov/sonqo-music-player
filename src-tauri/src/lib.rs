@@ -75,6 +75,8 @@ pub struct PersistedState {
     pub playback_rate: Option<f64>,
     #[serde(default)]
     pub listening_stats: Option<serde_json::Value>,
+    #[serde(default)]
+    pub normalization_lufs: Option<f64>,
 }
 
 fn state_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -287,6 +289,13 @@ async fn lyrics(app: AppHandle, id: String) -> Result<Lyrics, String> {
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn track_loudness(app: AppHandle, id: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || run_bridge(&app, &["loudness", &id]))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -538,6 +547,7 @@ pub fn run() {
             history,
             liked,
             lyrics,
+            track_loudness,
             rate_track,
             suggestions,
             account_action,

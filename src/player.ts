@@ -17,6 +17,9 @@ export class Player {
   private recent: Track[] = [];
   private index = -1;
   private volume = 0.8;
+  private normalizationLufs: number | null = -16;
+  private loudnessLkfs: number | null = null;
+  private loudnessCache = new Map<string, number>();
   private rate = 1;
   stats: ListeningStats = { items: {}, weeks: {}, years: {} };
   private lastStatsPersist = 0;
@@ -58,6 +61,7 @@ export class Player {
     this.queue = state.queue ?? [];
     this.index = state.currentIndex ?? -1;
     this.volume = typeof state.volume === "number" ? state.volume : 0.8;
+    this.normalizationLufs = state.normalizationLufs === undefined ? -16 : state.normalizationLufs;
     const rate = state.playbackRate ?? 1;
     this.rate = Math.min(2, Math.max(0.75, rate));
     this.audio.playbackRate = this.rate;
@@ -68,7 +72,7 @@ export class Player {
     for (const [id, entry] of Object.entries(state.streamCache ?? {})) {
       if (entry?.url && now - entry.at < 18_000) this.streamCache.set(id, entry);
     }
-    this.audio.volume = this.volume;
+    this.applyVolume();
 
     for (const event of ["timeupdate", "play", "pause", "ended", "error", "loadedmetadata"]) {
       this.audio.addEventListener(event, () => this.emit());
@@ -336,6 +340,9 @@ export class Player {
     this.recoverAttempts = 0;
     this.error = null;
     this.loading = true;
+    this.loudnessLkfs = null;
+    this.applyVolume();
+    void this.loadLoudness(track, seq);
     this.trackChangeHandler?.(track);
     this.recent = [track, ...this.recent.filter((item) => item.id !== track.id)].slice(0, 20);
     this.emit();
@@ -354,11 +361,12 @@ export class Player {
       }
       this.audio.src = url;
       this.audio.currentTime = 0;
-      this.audio.volume = previous ? 0 : this.volume;
+      const targetVolume = this.targetVolume();
+      this.audio.volume = previous ? 0 : targetVolume;
       await this.audio.play();
       if (previous) {
         const duration = Math.max(120, this.crossfadeMs);
-        this.fade(this.audio, 0, this.volume, duration);
+        this.fade(this.audio, 0, targetVolume, duration);
         this.fade(previous, previous.volume, 0, duration, () => {
           previous?.pause();
           if (this.outgoing === previous) this.outgoing = null;
@@ -367,7 +375,7 @@ export class Player {
       this.prefetchNext();
     } catch (err) {
       previous?.pause();
-      this.audio.volume = this.volume;
+      this.audio.volume = this.targetVolume();
       this.error = err instanceof Error ? err.message : String(err);
     } finally {
       if (seq === this.playSeq) this.loading = false;
@@ -452,9 +460,47 @@ export class Player {
     if (Number.isFinite(this.audio.duration)) this.audio.currentTime = ratio * this.audio.duration;
   }
 
+  private targetVolume(): number {
+    if (this.normalizationLufs == null || this.loudnessLkfs == null) return this.volume;
+    const gain = Math.min(1, Math.pow(10, (this.normalizationLufs - this.loudnessLkfs) / 20));
+    return Math.max(0, Math.min(1, this.volume * gain));
+  }
+
+  private applyVolume() {
+    this.audio.volume = this.targetVolume();
+  }
+
+  private async loadLoudness(track: Track, seq: number) {
+    if (this.normalizationLufs == null) return;
+    const cached = this.loudnessCache.get(track.id);
+    if (cached !== undefined) {
+      this.loudnessLkfs = cached;
+      this.applyVolume();
+      return;
+    }
+    const result = await api.trackLoudness(track.id).catch(() => null);
+    if (seq !== this.playSeq || this.current?.id !== track.id) return;
+    this.loudnessLkfs = result?.loudnessLkfs ?? null;
+    if (this.loudnessLkfs != null) this.loudnessCache.set(track.id, this.loudnessLkfs);
+    this.applyVolume();
+  }
+
+  get normalizationTarget(): number | null {
+    return this.normalizationLufs;
+  }
+
+  setNormalization(value: number | null) {
+    this.normalizationLufs = value;
+    if (value == null) this.loudnessLkfs = null;
+    else if (this.loudnessLkfs == null && this.current) void this.loadLoudness(this.current, this.playSeq);
+    this.applyVolume();
+    this.persist();
+    this.emit();
+  }
+
   setVolume(value: number) {
     this.volume = value;
-    this.audio.volume = value;
+    this.applyVolume();
     this.persist();
     this.emit();
   }
@@ -480,6 +526,7 @@ export class Player {
       recent: this.recent,
       streamCache: Object.fromEntries(this.streamCache),
       playbackRate: this.rate,
+      normalizationLufs: this.normalizationLufs,
       listeningStats: this.stats,
     });
   }

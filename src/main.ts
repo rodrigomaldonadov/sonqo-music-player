@@ -386,6 +386,12 @@ app.innerHTML = `
         <option value="1.75">1.75x</option>
         <option value="2">2x</option>
       </select>
+      <label class="progress-style" for="normalization-mode">Normalización de volumen</label>
+      <select class="progress-style" id="normalization-mode">
+        <option value="0">Desactivada</option>
+        <option value="-14">−14 LUFS</option>
+        <option value="-16">−16 LUFS</option>
+      </select>
       <label class="progress-style" for="backup-path">Respaldo (archivo .json)</label>
       <input id="backup-path" class="progress-style" type="text" placeholder="C:\\Users\\tu-usuario\\yt-music-backup.json" />
       <div class="modal__actions">
@@ -2564,6 +2570,13 @@ async function start() {
   rateSelect.onchange = () => {
     player.setRate(Number(rateSelect.value));
     debug("playback:rate", { rate: player.playbackRateValue });
+  };
+  const normalizationSelect = $<HTMLSelectElement>("#normalization-mode");
+  normalizationSelect.value = String(player.normalizationTarget ?? 0);
+  normalizationSelect.onchange = () => {
+    const value = Number(normalizationSelect.value);
+    player.setNormalization(value === 0 ? null : value);
+    debug("playback:normalization", { target: player.normalizationTarget });
   };
   $<HTMLButtonElement>("#btn-stats").onclick = () => {
     renderStats();

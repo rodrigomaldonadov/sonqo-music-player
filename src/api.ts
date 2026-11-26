@@ -17,6 +17,7 @@ export const api = {
   history: () => invoke<Track[]>("history"),
   liked: () => invoke<Track[]>("liked"),
   lyrics: (id: string) => invoke<Lyrics>("lyrics", { id }),
+  trackLoudness: (id: string) => invoke<{ loudnessLkfs: number | null }>("track_loudness", { id }),
   rateTrack: (id: string, rating: "like" | "dislike" | "remove") =>
     invoke<string>("account_action", { action: rating, videoId: id }).then((raw) => {
       const result = JSON.parse(raw) as { error?: string };

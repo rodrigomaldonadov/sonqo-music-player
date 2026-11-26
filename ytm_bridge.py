@@ -8,6 +8,7 @@ Comandos:
   history [cookies_path]            -> JSON array de escuchadas recientemente
   liked [cookies_path]              -> JSON array de Me gusta
   lyrics <video_id> [cookies_path]  -> JSON {"lyrics": ..., "source": ..., "synced": ...}
+  loudness <video_id> [cookies_path] -> JSON {"loudnessLkfs": number|null}
   rate <video_id> <like|dislike|remove> [cookies_path] -> JSON {"ok": true}
   update [force]                    -> JSON {"updated": bool, "version": "..."}
   login <cookies_output_path>       -> (legado) abre Chrome y guarda cookies
@@ -18,6 +19,7 @@ import os
 import subprocess
 import sys
 import time
+from statistics import median
 
 
 def _client(cookies):
@@ -302,6 +304,18 @@ def lyrics(video_id, cookies):
     return {"lines": lines, "synced": bool(data.get("hasTimestamps")), "source": data.get("source")}
 
 
+def loudness(video_id, cookies):
+    """Loudness integrada declarada por YouTube; no descarga ni analiza el audio."""
+    data = _client(cookies).get_song(video_id)
+    formats = (data.get("streamingData") or {}).get("adaptiveFormats") or []
+    values = [
+        float(item["trackAbsoluteLoudnessLkfs"])
+        for item in formats
+        if item.get("trackAbsoluteLoudnessLkfs") is not None
+    ]
+    return {"loudnessLkfs": round(median(values), 2) if values else None}
+
+
 def rate(video_id, rating, cookies):
     if not cookies:
         raise RuntimeError("Inicia sesión para valorar canciones")
@@ -421,6 +435,8 @@ def main():
             result = liked(cookies)
         elif command == "lyrics":
             result = lyrics(args[0], cookies)
+        elif command == "loudness":
+            result = loudness(args[0], cookies)
         elif command == "rate":
             result = rate(args[0], args[1], cookies)
         elif command == "suggestions":
