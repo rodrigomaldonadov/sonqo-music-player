@@ -19,10 +19,18 @@ use tauri_plugin_global_shortcut::{
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub struct TrackArtist {
+    pub name: String,
+    pub id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct Track {
     pub id: String,
     pub title: String,
     pub artist: String,
+    pub artists: Option<Vec<TrackArtist>>,
     pub duration: String,
     pub thumbnail: String,
     pub album: Option<String>,

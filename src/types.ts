@@ -1,7 +1,13 @@
+export interface TrackArtist {
+  name: string;
+  id?: string | null;
+}
+
 export interface Track {
   id: string;
   title: string;
   artist: string;
+  artists?: TrackArtist[];
   duration: string;
   thumbnail: string;
   album?: string | null;
@@ -68,6 +74,7 @@ export interface AlbumPage {
   kind: "album";
   name: string;
   artist: string;
+  artistId?: string | null;
   year?: string | null;
   thumbnail: string;
   tracks: Track[];

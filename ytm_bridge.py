@@ -65,28 +65,39 @@ def _client(cookies):
     return YTMusic(auth_json)
 
 
-def _track(item):
+def _track(item, fallback_thumb="", fallback_album=None, fallback_album_id=None, fallback_artist_id=None, fallback_artist_name=None):
     video_id = item.get("videoId")
     if not video_id:
         return None
-    artists = item.get("artists") or []
-    artist = ", ".join(
-        a.get("name", "") for a in artists if a.get("name")
-    ) or item.get("uploader") or "Desconocido"
-    thumb = "https://i.ytimg.com/vi/" + video_id + "/hqdefault.jpg"
-    album = item.get("album") or {}
-    album_name = album.get("name") if isinstance(album, dict) else album
-    album_id = album.get("browseId") if isinstance(album, dict) else item.get("albumId")
+    artists = [
+        {"name": a.get("name", ""), "id": a.get("id")}
+        for a in (item.get("artists") or [])
+        if isinstance(a, dict) and a.get("name")
+    ]
+    artist = ", ".join(a["name"] for a in artists) or item.get("uploader") or "Desconocido"
+    if not artists:
+        artists = [{"name": artist, "id": fallback_artist_id}]
+    if fallback_artist_id and fallback_artist_name:
+        wanted = fallback_artist_name.casefold()
+        for entry in artists:
+            if entry["name"].casefold() == wanted and not entry.get("id"):
+                entry["id"] = fallback_artist_id
+                break
     artist_id = item.get("browseId") if item.get("resultType") == "artist" else None
     if not artist_id:
-        for a in artists:
-            if isinstance(a, dict) and a.get("id"):
-                artist_id = a["id"]
-                break
+        artist_id = next((a.get("id") for a in artists if a.get("id")), fallback_artist_id)
+    thumb = _thumb(item) or fallback_thumb or ("https://i.ytimg.com/vi/" + video_id + "/hqdefault.jpg")
+    album = item.get("album") or {}
+    album_name = (album.get("name") if isinstance(album, dict) else album) or fallback_album
+    album_id = None
+    if isinstance(album, dict):
+        album_id = album.get("browseId") or album.get("id")
+    album_id = album_id or item.get("albumId") or fallback_album_id
     return {
         "id": video_id,
         "title": item.get("title", ""),
         "artist": artist,
+        "artists": artists,
         "duration": item.get("duration") or "0:00",
         "thumbnail": thumb,
         "album": album_name,
@@ -95,10 +106,10 @@ def _track(item):
     }
 
 
-def _tracks(items):
+def _tracks(items, fallback_thumb="", fallback_album=None, fallback_album_id=None, fallback_artist_id=None, fallback_artist_name=None):
     out = []
     for item in items or []:
-        track = _track(item)
+        track = _track(item, fallback_thumb, fallback_album, fallback_album_id, fallback_artist_id, fallback_artist_name)
         if track:
             out.append(track)
     return out
@@ -191,25 +202,37 @@ def stream(video_id, cookies):
 
 def _thumb(item):
     thumbs = item.get("thumbnails") or []
-    return thumbs[-1].get("url", "") if thumbs else ""
+    url = thumbs[-1].get("url", "") if thumbs else ""
+    return "https:" + url if url.startswith("//") else url
 
 
 def artist_page(browse_id, cookies):
     data = _client(cookies).get_artist(browse_id)
-    popular = _tracks((data.get("songs") or {}).get("results") or [])
+    artist_id = data.get("channelId") or browse_id
+    popular = _tracks(
+        (data.get("songs") or {}).get("results") or [],
+        fallback_artist_id=artist_id,
+        fallback_artist_name=data.get("name"),
+    )
     albums = []
-    for album in (data.get("albums") or {}).get("results") or []:
-        if album.get("browseId"):
+    seen_albums = set()
+    for group in [data.get("albums") or {}, data.get("singles") or {}]:
+        for album in group.get("results") or []:
+            browse_id = album.get("browseId")
+            if not browse_id or browse_id in seen_albums:
+                continue
+            seen_albums.add(browse_id)
             albums.append({
                 "title": album.get("title", ""),
-                "browseId": album["browseId"],
+                "browseId": browse_id,
                 "year": album.get("year"),
                 "thumbnail": _thumb(album),
             })
+    thumbnail = _thumb(data) or (popular[0]["thumbnail"] if popular else "") or (albums[0]["thumbnail"] if albums else "")
     return {
         "kind": "artist",
         "name": data.get("name", ""),
-        "thumbnail": _thumb(data),
+        "thumbnail": thumbnail,
         "subscribers": data.get("subscribers"),
         "popular": popular,
         "albums": albums,
@@ -221,15 +244,24 @@ def album_page(browse_id, cookies):
     artists = ", ".join(
         a.get("name", "") for a in (data.get("artists") or []) if a.get("name")
     )
-    tracks = _tracks(data.get("tracks") or [])
-    for track in tracks:
-        track["albumId"] = browse_id
+    album_artists = [a for a in (data.get("artists") or []) if isinstance(a, dict)]
+    artist_id = next((a.get("id") for a in album_artists if a.get("id")), None)
+    thumbnail = _thumb(data)
+    tracks = _tracks(
+        data.get("tracks") or [],
+        fallback_thumb=thumbnail,
+        fallback_album=data.get("title"),
+        fallback_album_id=browse_id,
+        fallback_artist_id=artist_id,
+        fallback_artist_name=album_artists[0].get("name") if album_artists else None,
+    )
     return {
         "kind": "album",
         "name": data.get("title", ""),
         "artist": artists,
+        "artistId": artist_id,
         "year": data.get("year"),
-        "thumbnail": _thumb(data),
+        "thumbnail": thumbnail,
         "tracks": tracks,
     }
 

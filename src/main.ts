@@ -37,10 +37,10 @@ import { appDataDir } from "@tauri-apps/api/path";
 import { HSStaticMethods } from "preline";
 import { emit, listen } from "@tauri-apps/api/event";
 import { api } from "./api";
-import { getPalette, getCoverUrl, isCoverLetterboxed } from "./covers";
+import { getArtworkCandidates, getArtworkUrl, getPalette, getCoverUrl, isCoverLetterboxed } from "./covers";
 import { Player } from "./player";
 import { drawWave } from "./waveform";
-import type { DetailPage, PersistedState, Playlist, Track, View } from "./types";
+import type { DetailPage, PersistedState, Playlist, Track, TrackArtist, View } from "./types";
 import "./style.css";
 
 const app = document.querySelector<HTMLDivElement>("#app")!;
@@ -52,7 +52,97 @@ function debug(event: string, detail: Record<string, unknown> = {}) {
 
 function coverAttrs(track: Track, size: number, extraClass = ""): string {
   const url = getCoverUrl(track, size);
-  return `class="cover${isCoverLetterboxed(url) ? " cover--letterbox" : ""}${extraClass ? ` ${extraClass}` : ""}" src="${escapeHtml(url)}" data-cover-id="${escapeHtml(track.id)}" data-cover-size="${size}"`;
+  return `class="cover${isCoverLetterboxed(url) ? " cover--letterbox" : ""}${extraClass ? ` ${extraClass}` : ""}" src="${escapeHtml(url)}" data-cover-id="${escapeHtml(track.id)}" data-cover-size="${size}" referrerpolicy="no-referrer"`;
+}
+
+function artworkHtml(url: string, size: number, className: string): string {
+  const resolved = getArtworkUrl(url, size);
+  if (!resolved) return "";
+  return `<img class="${className}" src="${escapeHtml(resolved)}" alt="" data-artwork-size="${size}" data-artwork-source="${escapeHtml(url)}" data-artwork-index="0" referrerpolicy="no-referrer" loading="lazy" decoding="async" />`;
+}
+
+function bindArtworkFallbacks(root: ParentNode) {
+  root.querySelectorAll<HTMLImageElement>("[data-artwork-source]").forEach((image) => {
+    const candidates = getArtworkCandidates(image.dataset.artworkSource ?? "", Number(image.dataset.artworkSize) || 180);
+    image.addEventListener("error", () => {
+      const index = Number(image.dataset.artworkIndex ?? 0) + 1;
+      if (index < candidates.length) {
+        image.dataset.artworkIndex = String(index);
+        image.src = candidates[index];
+        return;
+      }
+      image.hidden = true;
+      image.parentElement?.classList.add("artwork--fallback");
+    });
+  });
+}
+
+function trackArtists(track?: Track): TrackArtist[] {
+  if (!track) return [];
+  if (track.artists?.length) return track.artists.filter((artist) => artist.name);
+  return track.artist ? [{ name: track.artist, id: track.artistId }] : [];
+}
+
+function artistLinksHtml(track: Track): string {
+  return trackArtists(track).map((artist, index) => {
+    const separator = index ? ", " : "";
+    return artist.id
+      ? `${separator}<button class="artist-link" data-artist-id="${escapeHtml(artist.id)}">${escapeHtml(artist.name)}</button>`
+      : `${separator}<span>${escapeHtml(artist.name)}</span>`;
+  }).join("");
+}
+
+function navigableArtists(track?: Track | null): Array<TrackArtist & { id: string }> {
+  return trackArtists(track ?? undefined).filter((artist): artist is TrackArtist & { id: string } =>
+    typeof artist.id === "string" && artist.id.length > 0,
+  );
+}
+
+let artistPickerAnchor: HTMLElement | null = null;
+
+function closeArtistPicker() {
+  const menu = $<HTMLElement>("#context-menu");
+  const restoreFocus = menu.contains(document.activeElement);
+  menu.hidden = true;
+  document.querySelectorAll<HTMLElement>("[data-artist-picker]").forEach((button) => {
+    button.setAttribute("aria-expanded", "false");
+  });
+  if (restoreFocus) artistPickerAnchor?.focus();
+  artistPickerAnchor = null;
+}
+
+function openArtistPicker(track: Track, anchor: HTMLElement) {
+  if (npViewOpen) {
+    closeNowPlaying();
+    anchor = $<HTMLButtonElement>("#np-artist");
+  }
+  const artists = navigableArtists(track);
+  if (!artists.length) return;
+  if (artists.length === 1) {
+    if (npViewOpen) closeNowPlaying();
+    void openArtist(artists[0].id);
+    return;
+  }
+  const menu = $<HTMLElement>("#context-menu");
+  artistPickerAnchor = anchor;
+  menu.innerHTML = artists.map((artist, index) =>
+    `<button class="context-menu__item" data-artist-choice="${index}" role="menuitem">${escapeHtml(artist.name)}</button>`,
+  ).join("");
+  menu.hidden = false;
+  const rect = anchor.getBoundingClientRect();
+  const menuRect = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(12, Math.min(rect.left, window.innerWidth - menuRect.width - 12))}px`;
+  menu.style.top = `${Math.max(12, Math.min(rect.top - menuRect.height - 8, window.innerHeight - menuRect.height - 12))}px`;
+  anchor.setAttribute("aria-expanded", "true");
+  menu.querySelector<HTMLButtonElement>("[data-artist-choice]")?.focus();
+  menu.querySelectorAll<HTMLButtonElement>("[data-artist-choice]").forEach((button) => {
+    button.onclick = () => {
+      const artist = artists[Number(button.dataset.artistChoice)];
+      closeArtistPicker();
+      if (npViewOpen) closeNowPlaying();
+      if (artist) void openArtist(artist.id);
+    };
+  });
 }
 
 function addBadge(key: string, index: number): string {
@@ -72,7 +162,7 @@ function refreshLikeBadges() {
 }
 
 function refreshCovers() {
-  const all = [...liked, ...recent, ...results, ...player.tracks];
+  const all = [...liked, ...recent, ...results, ...player.tracks, ...detailTracks()];
   document.querySelectorAll<HTMLImageElement>("img[data-cover-id]").forEach((image) => {
     const track = all.find((item) => item.id === image.dataset.coverId);
     if (!track) return;
@@ -153,6 +243,7 @@ let lastNpTrackId = "";
 let waveResizeTimer = 0;
 let detailPage: DetailPage | null = null;
 let detailFrom: View = "home";
+const detailHistory: DetailPage[] = [];
 let lastStatsTime = 0;
 
 const iconNodes: Record<string, unknown> = {
@@ -560,8 +651,8 @@ app.innerHTML = `
           <div class="eq" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
         </div>
         <div class="now-playing__text">
-          <div class="now-playing__title" id="np-title">Nada en reproducción</div>
-          <div class="now-playing__artist" id="np-artist">&nbsp;</div>
+          <button class="now-playing__title" id="np-title" title="Abrir álbum" disabled>Nada en reproducción</button>
+          <button class="now-playing__artist" id="np-artist" data-artist-picker title="Abrir artista" aria-haspopup="menu" aria-expanded="false" disabled>&nbsp;</button>
         </div>
         <div class="now-playing__actions">
           <button class="icon-btn small" id="btn-dislike" title="No me gusta">${icon("ThumbsDown", 15)}</button>
@@ -618,7 +709,7 @@ app.innerHTML = `
             <span class="np-view__greeting">Reproduciendo ahora</span>
             <h1 class="np-view__title" id="np-view-title"></h1>
             <div class="np-view__songline">
-              <button class="np-view__artist" id="np-view-artist" type="button" aria-label="Ir al artista"></button>
+              <button class="np-view__artist" id="np-view-artist" type="button" data-artist-picker aria-haspopup="menu" aria-expanded="false" aria-label="Ir al artista"></button>
               <button class="np-ctrl" data-np-action="like" aria-label="Me gusta">${icon("Heart", 16)}</button>
             </div>
           </div>
@@ -822,14 +913,23 @@ function carouselHtml(title: string, tracks: Track[], key: string): string {
 function topArtists(): [string, Track[]][] {
   const groups = new Map<string, Track[]>();
   for (const track of liked) {
-    const artist = track.artist || "Desconocido";
-    const list = groups.get(artist) ?? [];
-    list.push(track);
-    groups.set(artist, list);
+    for (const artist of trackArtists(track)) {
+      const list = groups.get(artist.name) ?? [];
+      list.push(track);
+      groups.set(artist.name, list);
+    }
   }
   return [...groups.entries()]
     .sort((a, b) => b[1].length - a[1].length)
     .slice(0, 8);
+}
+
+function artistIdForGroup(name: string, tracks: Track[]): string | null {
+  for (const track of tracks) {
+    const artist = trackArtists(track).find((item) => item.name === name && item.id);
+    if (artist?.id) return artist.id;
+  }
+  return null;
 }
 
 function artistsHtml(): string {
@@ -844,7 +944,7 @@ function artistsHtml(): string {
         ${artists
           .map(
             ([artist, tracks], index) => `
-          <button class="home-artist-card" data-artist="${index}" aria-label="Reproducir canciones de ${escapeHtml(artist)}">
+          <button class="home-artist-card" data-artist="${index}" aria-label="Abrir página de ${escapeHtml(artist)}">
             <img ${coverAttrs(tracks[0], 120)} alt="" loading="lazy" decoding="async" />
             <span class="home-artist-card__name">${escapeHtml(artist)}</span>
             <span class="home-artist-card__meta">${tracks.length} ${tracks.length === 1 ? "canción" : "canciones"}</span>
@@ -908,12 +1008,13 @@ function bindTrackRows(root: ParentNode) {
       row.ondblclick = (event) => {
         if (event.button === 0 && !(event.target as HTMLElement).closest("button")) playIndependent(list[index]);
       };
-      const artistLink = row.querySelector<HTMLButtonElement>("[data-artist-link]");
-      if (artistLink) artistLink.onclick = (event) => {
-        event.stopPropagation();
-        const id = list[index]?.artistId;
-        if (id) void openArtist(id);
-      };
+      row.querySelectorAll<HTMLButtonElement>("[data-artist-id]").forEach((artistLink) => {
+        artistLink.onclick = (event) => {
+          event.stopPropagation();
+          const id = artistLink.dataset.artistId;
+          if (id) void openArtist(id);
+        };
+      });
     });
     const playAll = scope.querySelector<HTMLButtonElement>("[data-playall]");
     if (playAll) playAll.onclick = () => void player.playQueue(list, 0);
@@ -992,27 +1093,27 @@ function recommendationSeeds(anchor: Track): Track[] {
 function rankRecommendations(anchor: Track, limit: number): Track[] {
   const current = player.current ?? anchor;
   const next = player.tracks[player.currentIndex + 1];
-  const currentArtist = normalized(current.artist);
+  const currentArtists = new Set(trackArtists(current).map((artist) => normalized(artist.name)));
   const currentAlbum = normalized(current.album);
-  const nextArtist = normalized(next?.artist);
+  const nextArtists = new Set(trackArtists(next).map((artist) => normalized(artist.name)));
   const nextAlbum = normalized(next?.album);
   const tasteTracks = [...liked, ...recent, ...player.recentTracks];
-  const tasteArtists = new Set(tasteTracks.map((track) => normalized(track.artist)));
+  const tasteArtists = new Set(tasteTracks.flatMap((track) => trackArtists(track).map((artist) => normalized(artist.name))));
   const tasteAlbums = new Set(tasteTracks.map((track) => normalized(track.album)));
   const scored = recommendationPool
     .filter((track) => !player.isSeen(track.id) && !dislikedIds.has(track.id))
     .map((track, index) => {
-      const artist = normalized(track.artist);
+      const artists = trackArtists(track).map((artist) => normalized(artist.name));
       const album = normalized(track.album);
       const score =
-        (artist && artist === currentArtist ? 6 : 0) +
+        (artists.some((artist) => currentArtists.has(artist)) ? 6 : 0) +
         (album && album === currentAlbum ? 8 : 0) +
-        (artist && artist === nextArtist ? 3 : 0) +
+        (artists.some((artist) => nextArtists.has(artist)) ? 3 : 0) +
         (album && album === nextAlbum ? 4 : 0) +
-        (tasteArtists.has(artist) ? 2 : 0) +
+        (artists.some((artist) => tasteArtists.has(artist)) ? 2 : 0) +
         (tasteAlbums.has(album) ? 2 : 0) -
         index * 0.02;
-      return { track, artist, score };
+      return { track, artist: artists[0] ?? "", score };
     })
     .sort((a, b) => b.score - a.score);
   const selected: Track[] = [];
@@ -1238,40 +1339,81 @@ function renderSuggestions() {
 function groupTracks(tracks: Track[], by: "album" | "artist"): Array<[string, Track[]]> {
   const map = new Map<string, Track[]>();
   for (const track of tracks) {
-    const key = by === "album" ? track.album || "Sin álbum" : track.artist;
-    if (!map.has(key)) map.set(key, []);
-    map.get(key)!.push(track);
+    const keys = by === "album" ? [track.album || "Sin álbum"] : trackArtists(track).map((artist) => artist.name);
+    for (const key of keys) {
+      if (!map.has(key)) map.set(key, []);
+      map.get(key)!.push(track);
+    }
   }
   return [...map.entries()].sort((a, b) => b[1].length - a[1].length);
 }
 
+function backFromDetail(fallback?: DetailPage | null) {
+  const previous = fallback ?? detailHistory.pop();
+  if (previous) {
+    detailPage = previous;
+    view = "detail";
+    updateNav();
+    renderContent();
+    return;
+  }
+  view = detailFrom;
+  updateNav();
+  renderContent();
+}
+
+function showDetailError(kind: "artist" | "album", id: string, error: unknown, fallback?: DetailPage | null) {
+  debug(`${kind}:error`, { id, error: String(error) });
+  content.innerHTML = `
+    <div class="empty">
+      <div class="empty__mark">${icon(kind === "artist" ? "UserRound" : "Music2", 42)}</div>
+      <h1>No se pudo cargar ${kind === "artist" ? "este artista" : "este álbum"}</h1>
+      <p>Comprueba tu conexión y vuelve a intentarlo.</p>
+      <div class="home-hero-actions">
+        <button class="home-hero-play" id="detail-retry" type="button">${icon("RotateCcw", 16)} Reintentar</button>
+        <button class="detail-shuffle-btn" id="detail-error-back" type="button">${icon("ChevronLeft", 16)} Volver</button>
+      </div>
+    </div>`;
+  $<HTMLButtonElement>("#detail-retry").onclick = () => {
+    if (kind === "artist") void openArtist(id);
+    else void openAlbum(id);
+  };
+  $<HTMLButtonElement>("#detail-error-back").onclick = () => backFromDetail(fallback);
+}
+
 async function openArtist(browseId: string) {
+  const fallback = view === "detail" ? detailPage : null;
+  if (fallback) detailHistory.push(fallback);
+  else detailHistory.length = 0;
+  if (!fallback) detailFrom = view;
   showSkeleton("hero");
   try {
-    detailFrom = view;
     detailPage = (await api.artistPage(browseId)) as DetailPage;
     debug("artist:ok", { id: browseId, popular: detailPage.kind === "artist" ? detailPage.popular.length : 0 });
     view = "detail";
     updateNav();
     renderContent();
   } catch (err) {
-    debug("artist:error", { id: browseId, error: String(err) });
-    showError(String(err));
+    if (fallback) detailHistory.pop();
+    showDetailError("artist", browseId, err, fallback);
   }
 }
 
 async function openAlbum(browseId: string) {
+  const fallback = view === "detail" ? detailPage : null;
+  if (fallback) detailHistory.push(fallback);
+  else detailHistory.length = 0;
+  if (!fallback) detailFrom = view;
   showSkeleton("rows", 6);
   try {
-    detailFrom = view;
     detailPage = (await api.albumPage(browseId)) as DetailPage;
     debug("album:ok", { id: browseId, tracks: detailPage.kind === "album" ? detailPage.tracks.length : 0 });
     view = "detail";
     updateNav();
     renderContent();
   } catch (err) {
-    debug("album:error", { id: browseId, error: String(err) });
-    showError(String(err));
+    if (fallback) detailHistory.pop();
+    showDetailError("album", browseId, err, fallback);
   }
 }
 
@@ -1385,7 +1527,7 @@ function renderContent() {
       card.onclick = () => {
         const group = artistGroups[Number(card.dataset.artist)];
         if (!group) return;
-        const browseId = group[1][0]?.artistId;
+        const browseId = artistIdForGroup(group[0], group[1]);
         if (browseId) {
           void openArtist(browseId);
           return;
@@ -1500,53 +1642,76 @@ function renderContent() {
   if (view === "detail" && detailPage) {
     const page = detailPage;
     const tracks = page.kind === "artist" ? page.popular : page.tracks;
+    const coverUrl = getArtworkUrl(page.thumbnail, 196);
+    const backdropUrl = getArtworkUrl(page.thumbnail, 640);
+    const albumCount = page.kind === "artist" ? page.albums.length : 0;
+    const meta = page.kind === "artist"
+      ? [page.subscribers, albumCount ? `${albumCount} ${albumCount === 1 ? "álbum" : "álbumes"}` : ""].filter(Boolean).join(" · ")
+      : [page.artist, page.year, `${tracks.length} ${tracks.length === 1 ? "canción" : "canciones"}`].filter(Boolean).join(" · ");
+    const metaHtml = page.kind === "album" && page.artistId
+      ? `<button class="detail-header__artist" data-detail-artist>${escapeHtml(page.artist)}</button>${page.year ? ` · ${escapeHtml(page.year)}` : ""} · ${tracks.length} ${tracks.length === 1 ? "canción" : "canciones"}`
+      : escapeHtml(meta);
     content.innerHTML = `
-      <div class="detail-header" id="detail-header">
-        <img class="detail-header__cover" src="${escapeHtml(page.thumbnail)}" alt="" />
-        <div class="detail-header__info">
-          <button class="detail-back" id="detail-back">Volver</button>
-          <span class="detail-header__kind">${page.kind === "artist" ? "Artista" : "Álbum"}</span>
-          <h1>${escapeHtml(page.name)}</h1>
-          <p>${escapeHtml(page.kind === "artist" ? page.subscribers ?? "" : `${page.artist}${page.year ? " · " + page.year : ""}`)}</p>
-          <div class="home-hero-actions">
-            <button class="home-hero-play" id="detail-play">${icon("Play", 15)} Reproducir</button>
-            <button class="icon-btn" id="detail-shuffle" title="Reproducir en aleatorio" aria-label="Reproducir en aleatorio">${icon("Shuffle", 16)}</button>
+      <div class="detail-view">
+        <header class="detail-header" id="detail-header">
+          ${backdropUrl ? artworkHtml(page.thumbnail, 640, "detail-header__backdrop") : ""}
+          <div class="detail-header__scrim"></div>
+          <div class="detail-header__art ${page.kind === "artist" ? "detail-header__art--artist" : ""}">
+            <span class="detail-header__fallback" aria-hidden="true">${icon(page.kind === "artist" ? "UserRound" : "Music2", 56)}</span>
+            ${coverUrl ? artworkHtml(page.thumbnail, 196, "detail-header__cover") : ""}
           </div>
-        </div>
-      </div>
-      <div class="section-head"><h2>${page.kind === "artist" ? "Populares" : "Canciones"}</h2><span>${tracks.length}</span></div>
-      <div class="track-list" data-list="detail">
-        ${tracks.map((track, index) => `
-          <div class="track-row" data-index="${index}">
-            <div class="track-row__art"><img ${coverAttrs(track, 52)} alt="" loading="lazy" />${likeBadge(track.id)}${addBadge("detail", index)}</div>
-            <div class="track-row__main">
-              <div class="track-row__title">${escapeHtml(track.title)}</div>
-              <div class="track-row__sub"><button class="artist-link" data-artist-link="${index}">${escapeHtml(track.artist)}</button>${track.album ? " · " + escapeHtml(track.album) : ""}</div>
+          <div class="detail-header__info">
+            <button class="detail-back" id="detail-back" type="button">${icon("ChevronLeft", 16)} Volver</button>
+            <span class="detail-header__kind">${page.kind === "artist" ? "Artista" : "Álbum"}</span>
+            <h1 class="detail-header__title" title="${escapeHtml(page.name)}">${escapeHtml(page.name)}</h1>
+            <p class="detail-header__meta">${metaHtml}</p>
+            <div class="home-hero-actions">
+              <button class="home-hero-play" id="detail-play" type="button" ${tracks.length ? "" : "disabled"}>${icon("Play", 16)} Reproducir</button>
+              <button class="detail-shuffle-btn" id="detail-shuffle" type="button" ${tracks.length ? "" : "disabled"}>${icon("Shuffle", 16)} Aleatorio</button>
             </div>
-            <div class="track-row__duration">${escapeHtml(track.duration)}</div>
-            <button class="track-row__play" data-play="${index}" title="Reproducir">${icon("Play", 13)}</button>
-          </div>`).join("")}
-      </div>
-      ${page.kind === "artist" && page.albums.length ? `
-        <div class="section-head"><h2>Discografía</h2><span>${page.albums.length}</span></div>
-        <div class="playlist-grid">${page.albums.map((album, index) => `
-          <button class="playlist-card" data-detail-album="${index}">
-            <img class="playlist-card__cover" src="${escapeHtml(album.thumbnail)}" alt="" loading="lazy" />
-            <span class="playlist-card__title">${escapeHtml(album.title)}</span>
-            <span class="playlist-card__count">${escapeHtml(album.year ?? "")}</span>
-          </button>`).join("")}</div>` : ""}`;
+          </div>
+        </header>
+        <section class="detail-section">
+          <div class="section-head"><h2>${page.kind === "artist" ? "Populares" : "Canciones"}</h2><span>${tracks.length} ${tracks.length === 1 ? "canción" : "canciones"}</span></div>
+          ${tracks.length ? `<div class="track-list" data-list="detail">
+            ${tracks.map((track, index) => `
+              <div class="track-row" data-index="${index}">
+                <div class="track-row__art"><img ${coverAttrs(track, 52)} alt="" loading="lazy" />${likeBadge(track.id)}${addBadge("detail", index)}</div>
+                <div class="track-row__main">
+                  <div class="track-row__title">${escapeHtml(track.title)}</div>
+                  <div class="track-row__sub">${artistLinksHtml(track)}${page.kind === "artist" && track.album ? " · " + escapeHtml(track.album) : ""}</div>
+                </div>
+                <div class="track-row__duration">${escapeHtml(track.duration)}</div>
+                <button class="track-row__play" data-play="${index}" title="Reproducir">${icon("Play", 13)}</button>
+              </div>`).join("")}
+          </div>` : `<div class="empty empty--inline"><p>No hay canciones disponibles en esta sección.</p></div>`}
+        </section>
+        ${page.kind === "artist" && page.albums.length ? `
+          <section class="detail-section">
+            <div class="section-head"><h2>Discografía</h2><span>${albumCount} ${albumCount === 1 ? "álbum" : "álbumes"}</span></div>
+            <div class="detail-albums-grid">${page.albums.map((album, index) => `
+              <button class="detail-album-card" data-detail-album="${index}" type="button" aria-label="Abrir álbum ${escapeHtml(album.title)}${album.year ? ` (${escapeHtml(album.year)})` : ""}">
+                <span class="detail-album-card__art">
+                  <span class="detail-album-card__fallback" aria-hidden="true">${icon("Music2", 36)}</span>
+                  ${album.thumbnail ? artworkHtml(album.thumbnail, 180, "detail-album-card__img") : ""}
+                </span>
+                <span class="detail-album-card__title" title="${escapeHtml(album.title)}">${escapeHtml(album.title)}</span>
+                ${album.year ? `<span class="detail-album-card__meta">${escapeHtml(album.year)}</span>` : ""}
+              </button>`).join("")}</div>
+          </section>` : ""}
+      </div>`;
+    bindArtworkFallbacks(content);
     const header = content.querySelector<HTMLElement>("#detail-header");
-    if (header) applyColors(header, page.thumbnail);
-    $<HTMLButtonElement>("#detail-back").onclick = () => {
-      view = detailFrom;
-      updateNav();
-      renderContent();
-    };
+    if (header && coverUrl) applyColors(header, coverUrl);
+    $<HTMLButtonElement>("#detail-back").onclick = () => backFromDetail();
     $<HTMLButtonElement>("#detail-play").onclick = () => void player.playQueue(tracks, 0);
     $<HTMLButtonElement>("#detail-shuffle").onclick = () => {
       if (!player.isShuffled) player.toggleShuffle();
       void player.playQueue(tracks, 0);
     };
+    content.querySelector<HTMLButtonElement>("[data-detail-artist]")?.addEventListener("click", () => {
+      if (page.kind === "album" && page.artistId) void openArtist(page.artistId);
+    });
     content.querySelectorAll<HTMLButtonElement>("[data-detail-album]").forEach((button) => {
       button.onclick = () => {
         if (page.kind !== "artist") return;
@@ -1570,7 +1735,7 @@ function renderContent() {
                 <div class="track-row__art"><img ${coverAttrs(track, 52)} alt="" loading="lazy" />${likeBadge(track.id)}${addBadge("results", index)}</div>
                 <div class="track-row__main">
                   <div class="track-row__title">${escapeHtml(track.title)}</div>
-                  <div class="track-row__sub"><button class="artist-link" data-artist-link="${index}">${escapeHtml(track.artist)}</button>${track.album ? " · " + escapeHtml(track.album) : ""}</div>
+                  <div class="track-row__sub">${artistLinksHtml(track)}${track.album ? " · " + escapeHtml(track.album) : ""}</div>
                 </div>
                 <div class="track-row__duration">${escapeHtml(track.duration)}</div>
                 <button class="track-row__play" data-play="${index}" title="Reproducir">${icon("Play", 13)}</button>
@@ -1582,7 +1747,7 @@ function renderContent() {
         body = groups.length
           ? `<div class="section-head"><h1>${searchFilter === "albums" ? "Álbumes" : "Artistas"}</h1><span>${groups.length}</span></div>
             <div class="home-artists__grid">${groups.map(([name, tracks], index) => `
-              <button class="home-artist-card" data-group="${index}" aria-label="Reproducir ${escapeHtml(name)}">
+              <button class="home-artist-card" data-group="${index}" aria-label="Abrir página de ${escapeHtml(name)}">
                 <img ${coverAttrs(tracks[0], 120)} alt="" loading="lazy" decoding="async" />
                 <span class="home-artist-card__name">${escapeHtml(name)}</span>
                 <span class="home-artist-card__meta">${tracks.length} ${tracks.length === 1 ? "canción" : "canciones"}</span>
@@ -1619,7 +1784,7 @@ function renderContent() {
       button.onclick = () => {
         const group = searchGroups[Number(button.dataset.group)];
         if (!group) return;
-        const browseId = searchFilter === "artists" ? group[1][0]?.artistId : group[1][0]?.albumId;
+        const browseId = searchFilter === "artists" ? artistIdForGroup(group[0], group[1]) : group[1][0]?.albumId;
         if (browseId) {
           if (searchFilter === "artists") void openArtist(browseId);
           else void openAlbum(browseId);
@@ -1719,7 +1884,7 @@ function renderQueue() {
         <img ${coverAttrs(track, 42)} alt="" loading="lazy" />
         <div class="queue-row__meta">
           <div class="queue-row__title">${escapeHtml(track.title)}</div>
-          <div class="queue-row__sub">${escapeHtml(track.artist)}</div>
+          <div class="queue-row__sub">${artistLinksHtml(track)}</div>
         </div>
         ${index === player.currentIndex ? "" : `<span class="queue-row__remove" data-remove="${index}" role="button" tabindex="0" aria-label="Quitar de la cola">${icon("X", 13)}</span>`}
       </div>`,
@@ -1727,8 +1892,15 @@ function renderQueue() {
     .join("");
   list.querySelectorAll<HTMLElement>("[data-q]").forEach((row) => {
     row.onclick = (event) => {
-      if ((event.target as HTMLElement).closest("[data-remove]")) return;
+      if ((event.target as HTMLElement).closest("[data-remove], [data-artist-id]")) return;
       void player.playAt(Number(row.dataset.q));
+    };
+  });
+  list.querySelectorAll<HTMLButtonElement>("[data-artist-id]").forEach((button) => {
+    button.onclick = (event) => {
+      event.stopPropagation();
+      const id = button.dataset.artistId;
+      if (id) void openArtist(id);
     };
   });
   list.querySelectorAll<HTMLElement>("[data-remove]").forEach((button) => {
@@ -1772,8 +1944,17 @@ function renderTrackInfo(rebuildQueue: boolean) {
   const likedBadge = $<HTMLElement>("#np-liked");
   setAttr(likedBadge, "data-like-id", track?.id ?? "");
   likedBadge.classList.toggle("cover-like--on", Boolean(track && likedIds.has(track.id)));
-  setText($<HTMLElement>("#np-title"), track?.title ?? "Nada en reproducción");
-  setText($<HTMLElement>("#np-artist"), track?.artist ?? "\u00a0");
+  const titleLink = $<HTMLButtonElement>("#np-title");
+  const artistLink = $<HTMLButtonElement>("#np-artist");
+  setText(titleLink, track?.title ?? "Nada en reproducción");
+  setText(artistLink, track?.artist ?? "\u00a0");
+  const artists = navigableArtists(track);
+  titleLink.disabled = !track?.albumId;
+  artistLink.disabled = !artists.length;
+  titleLink.title = track?.albumId ? `Abrir álbum ${track.album ?? track.title}` : "Álbum no disponible";
+  artistLink.title = artists.length > 1 ? "Elegir artista" : artists.length === 1 ? `Abrir página de ${artists[0].name}` : "Artista no disponible";
+  setAttr(titleLink, "aria-label", titleLink.title);
+  setAttr(artistLink, "aria-label", artistLink.title);
   const app = document.querySelector<HTMLElement>(".app");
   if (app) setVar(app, "--now-cover", track ? `url("${track.thumbnail.replace(/"/g, "%22")}")` : "none");
   if (rebuildQueue) {
@@ -2193,7 +2374,12 @@ function updateNowPlayingTrack() {
   if (cover.getAttribute("src") !== url) cover.src = url;
   if (backdrop.getAttribute("src") !== url) backdrop.src = url;
   $<HTMLElement>("#np-view-title").textContent = track.title;
-  $<HTMLElement>("#np-view-artist").textContent = track.artist;
+  const npArtist = $<HTMLButtonElement>("#np-view-artist");
+  npArtist.textContent = track.artist;
+  npArtist.disabled = !navigableArtists(track).length;
+  npArtist.title = navigableArtists(track).length > 1 ? "Elegir artista" : `Abrir página de ${track.artist}`;
+  npArtist.setAttribute("aria-haspopup", "menu");
+  npArtist.setAttribute("aria-expanded", "false");
   window.clearTimeout(manualTimer);
   manualOffset = 0;
   manualUntil = 0;
@@ -2268,6 +2454,7 @@ function closeNowPlaying() {
 }
 
 function trapNpFocus(event: KeyboardEvent) {
+  if (!$<HTMLElement>("#context-menu").hidden) return;
   const view = $<HTMLElement>("#np-view");
   const focusable = [...view.querySelectorAll<HTMLElement>("button, input, [tabindex]:not([tabindex='-1'])")]
     .filter((element) => !element.hasAttribute("disabled"));
@@ -2595,9 +2782,8 @@ function openContextMenu(event: MouseEvent) {
     } });
     items.push({ label: "Añadir a la cola", action: () => { player.addToQueue(current); renderQueue(); } });
     items.push({ label: "Reproducir a continuación", action: () => { player.playNext(current); renderQueue(); } });
-    if (current.artistId) {
-      const id = current.artistId;
-      items.push({ label: "Ir al artista", action: () => { if (npViewOpen) closeNowPlaying(); void openArtist(id); } });
+    for (const artist of navigableArtists(current)) {
+      items.push({ label: `Ir a ${artist.name}`, action: () => { if (npViewOpen) closeNowPlaying(); void openArtist(artist.id); } });
     }
     if (current.albumId) {
       const id = current.albumId;
@@ -2665,12 +2851,18 @@ function bindEvents() {
     if (event.button !== 0 || (event.target as HTMLElement).closest("button")) return;
     openNowPlaying(event.currentTarget as HTMLElement);
   });
-  $<HTMLButtonElement>("#np-back").onclick = closeNowPlaying;
-  $<HTMLButtonElement>("#np-view-artist").onclick = () => {
+  $<HTMLButtonElement>("#np-title").onclick = () => {
+    const id = player.current?.albumId;
+    if (id) void openAlbum(id);
+  };
+  $<HTMLButtonElement>("#np-artist").onclick = (event) => {
     const track = player.current;
-    if (!track?.artistId) return;
-    closeNowPlaying();
-    void openArtist(track.artistId);
+    if (track) openArtistPicker(track, event.currentTarget as HTMLElement);
+  };
+  $<HTMLButtonElement>("#np-back").onclick = closeNowPlaying;
+  $<HTMLButtonElement>("#np-view-artist").onclick = (event) => {
+    const track = player.current;
+    if (track) openArtistPicker(track, event.currentTarget as HTMLElement);
   };
   $<HTMLElement>("#np-view").addEventListener("click", (event) => {
     const target = event.target as HTMLElement;
@@ -3038,7 +3230,7 @@ function bindEvents() {
       return;
     }
     if (event.key === "Escape" && !contextMenu.hidden) {
-      contextMenu.hidden = true;
+      closeArtistPicker();
       return;
     }
     const tag = (event.target as HTMLElement).tagName;
@@ -3127,6 +3319,7 @@ async function start() {
   player.onRecovery = (detail) => debug("stream:recover", detail);
   player.onChange(renderPlayer);
   player.onTrackChange((track) => {
+    closeArtistPicker();
     debug("audio:track-change", { id: track.id });
     player.addPlay(track);
     applyGlobalAccent(track);
@@ -3148,7 +3341,7 @@ async function start() {
   document.addEventListener("contextmenu", openContextMenu, true);
   document.addEventListener("pointerdown", (event) => {
     const menu = $<HTMLElement>("#context-menu");
-    if (!menu.hidden && !menu.contains(event.target as Node)) menu.hidden = true;
+    if (!menu.hidden && !menu.contains(event.target as Node)) closeArtistPicker();
     if (!(event.target as HTMLElement).closest(".search-wrap")) hideSuggestions();
   }, true);
   document.addEventListener("click", (event) => {

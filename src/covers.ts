@@ -6,16 +6,33 @@ const pending = new Map<string, Promise<string>>();
 const imageCache = new Map<string, HTMLImageElement>();
 
 function candidates(url: string, pixels: number): string[] {
-  if (url.includes("googleusercontent.com")) {
-    return [url.replace(/=[^=]*$/, `=w${pixels}-h${pixels}`)];
+  const normalized = url.startsWith("//") ? `https:${url}` : url;
+  if (!normalized) return [];
+  if (normalized.includes("googleusercontent.com") || normalized.includes("ggpht.com")) {
+    const base = normalized.replace(/=(?:w|h|s)\d+[^/]*$/, "");
+    return [
+      `${base}=w${pixels}-h${pixels}-l90-rj`,
+      `${base}=w${pixels}-h${pixels}`,
+      `${base}=w512-h512-l90-rj`,
+      normalized,
+    ];
   }
-  const id = url.match(/\/vi\/([^/]+)\//)?.[1];
-  if (!id) return [url];
+  const id = normalized.match(/\/vi\/([^/]+)\//)?.[1];
+  if (!id) return [normalized];
   return [
     `https://i.ytimg.com/vi/${id}/maxresdefault.jpg`,
     `https://i.ytimg.com/vi/${id}/sddefault.jpg`,
     `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
   ];
+}
+
+export function getArtworkCandidates(url: string, size: number): string[] {
+  const pixels = Math.min(640, Math.max(64, Math.round(size * (window.devicePixelRatio || 1))));
+  return candidates(url, pixels);
+}
+
+export function getArtworkUrl(url: string, size: number): string {
+  return getArtworkCandidates(url, size)[0] ?? "";
 }
 
 function isLetterboxed(url: string): boolean {
@@ -28,6 +45,7 @@ function loadImage(url: string): Promise<HTMLImageElement | null> {
   return new Promise((resolve) => {
     const image = new Image();
     image.crossOrigin = "anonymous";
+    image.referrerPolicy = "no-referrer";
     image.onload = () => {
       imageCache.set(url, image);
       resolve(image);
