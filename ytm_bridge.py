@@ -12,6 +12,7 @@ Comandos:
   transition <video_id> [cookies_path] -> JSON {"crossfadeMs": 3000|6000|9000, "transitionAt": number, "startAt": number, "duration": number}
   resolve_artist <name> [cookies_path] -> JSON {"id": "UC...", "name": "..."}
   resolve_album <video_id> <title> <artist> [cookies_path] -> JSON {"id": "MPRE...", "name": "..."}
+  alternatives <video_id> <title> <artist> <duration> <album> [cookies_path] -> JSON array de alternativas reproducibles
   rate <video_id> <like|dislike|remove> [cookies_path] -> JSON {"ok": true}
   update [force]                    -> JSON {"updated": bool, "version": "..."}
   login <cookies_output_path>       -> (legado) abre Chrome y guarda cookies
@@ -271,6 +272,11 @@ def _artist_key(name):
     return "".join(char for char in normalized if not unicodedata.combining(char) and char.isalnum())
 
 
+def _artist_match_key(name):
+    without_topic = re.sub(r"\s*[-–—]\s*topic\s*$", "", str(name or ""), flags=re.IGNORECASE)
+    return _artist_key(without_topic)
+
+
 def resolve_artist(name, cookies):
     """Resuelve un artista sin ID solo si hay una coincidencia exacta inequívoca."""
     query = name.strip()
@@ -325,6 +331,69 @@ def resolve_album(video_id, title, artist, cookies):
     if len(matches) > 1:
         raise RuntimeError("Hay varias ediciones de ese álbum")
     raise RuntimeError("No se encontró el álbum de esta canción")
+
+
+def find_alternatives(video_id, title, artist, duration, album, cookies):
+    """Busca alternativas de una pista caída y valida hasta seis candidatos.
+
+    Exige título normalizado exacto, todos los artistas originales y la misma
+    duración cuando la original es válida. Prioriza el álbum original y solo
+    devuelve candidatos reproducibles, sin imprimir ni registrar URLs firmadas.
+    """
+    results = _client(cookies).search(f"{title} {artist}", filter="songs", limit=20) or []
+    title_key = _artist_key(title or "")
+    wanted_duration = _duration_seconds(duration)
+    wanted_artists = set()
+    for name in str(artist or "").split(","):
+        key = _artist_match_key(name)
+        if key:
+            wanted_artists.add(key)
+
+    matches = []
+    for item in results:
+        candidate_id = item.get("videoId")
+        if not candidate_id or candidate_id == video_id:
+            continue
+        if _artist_key(item.get("title") or "") != title_key:
+            continue
+        if wanted_duration is not None and _duration_seconds(item.get("duration")) != wanted_duration:
+            continue
+        candidate_artists = set()
+        for entry in item.get("artists") or []:
+            if isinstance(entry, dict):
+                key = _artist_match_key(entry.get("name"))
+                if key:
+                    candidate_artists.add(key)
+        if not candidate_artists and item.get("uploader"):
+            key = _artist_match_key(item.get("uploader"))
+            if key:
+                candidate_artists.add(key)
+        if wanted_artists and not wanted_artists.issubset(candidate_artists):
+            continue
+        matches.append(item)
+
+    album_name = str(album or "").strip()
+
+    def album_rank(item):
+        candidate_album = item.get("album") or {}
+        candidate_name = candidate_album.get("name") if isinstance(candidate_album, dict) else candidate_album
+        return 0 if _artist_key(str(candidate_name or "")) == _artist_key(album_name) else 1
+
+    if album_name:
+        matches.sort(key=album_rank)
+
+    alternatives = []
+    for item in matches[:6]:
+        try:
+            url, _ = _stream_once(item["videoId"], cookies)
+        except Exception:  # Un candidato fallido no impide probar los demás.
+            continue
+        if not url:
+            continue
+        track = _track(item)
+        if track:
+            alternatives.append({"track": track, "url": url})
+    return alternatives
 
 
 def artist_page(browse_id, cookies):
@@ -404,6 +473,22 @@ def playlist(playlist_id, cookies):
 def history(cookies):
     # El historial se guarda localmente en state.json (no expuesto por la API).
     return []
+
+
+def _duration_seconds(value):
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value) or value <= 0 or int(value) != value:
+            return None
+        return int(value)
+    parts = str(value or "").strip().split(":")
+    if not 1 <= len(parts) <= 3 or any(not part.isdigit() for part in parts):
+        return None
+    if any(len(part) > 2 or int(part) >= 60 for part in parts[1:]):
+        return None
+    seconds = 0
+    for part in parts:
+        seconds = seconds * 60 + int(part)
+    return seconds or None
 
 
 def _duration(value):
@@ -703,6 +788,8 @@ def main():
             result = resolve_artist(args[0], cookies)
         elif command == "resolve_album":
             result = resolve_album(args[0], args[1], args[2], cookies)
+        elif command == "alternatives":
+            result = find_alternatives(args[0], args[1], args[2], args[3], args[4], cookies)
         elif command == "album":
             result = album_page(args[0], cookies)
         elif command == "playlists":

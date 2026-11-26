@@ -1,9 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { Lyrics, PersistedState, Playlist, Track, TransitionPlan } from "./types";
+import type { Lyrics, PersistedState, Playlist, StreamAlternative, Track, TransitionPlan } from "./types";
 
 export const api = {
   search: (query: string) => invoke<Track[]>("search", { query }),
   resolveStream: (id: string) => invoke<string>("resolve_stream", { id }),
+  findAlternatives: (videoId: string, title: string, artist: string, duration: string, album: string | null) =>
+    invoke<StreamAlternative[]>("find_alternatives", { videoId, title, artist, duration, album }),
   updateYtdlp: (force = false) => invoke<{ updated: boolean; version: string; error?: string }>("update_ytdlp", { force }),
   backupExport: (path: string, json: string) => invoke("backup_export", { path, json }),
   backupImport: (path: string) => invoke<string>("backup_import", { path }),

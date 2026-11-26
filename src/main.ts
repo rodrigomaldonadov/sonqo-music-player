@@ -40,7 +40,7 @@ import { api } from "./api";
 import { getArtworkCandidates, getArtworkUrl, getPalette, getCoverUrl, isCoverLetterboxed } from "./covers";
 import { Player } from "./player";
 import { drawWave } from "./waveform";
-import type { DetailPage, PersistedState, Playlist, Track, TrackArtist, View } from "./types";
+import type { DetailPage, PersistedState, Playlist, StreamAlternative, Track, TrackArtist, View } from "./types";
 import "./style.css";
 
 const app = document.querySelector<HTMLDivElement>("#app")!;
@@ -938,6 +938,17 @@ app.innerHTML = `
         <button class="btn-danger" id="cookies-clear">Desconectar cuenta</button>
         <button class="btn-secondary" id="cookies-save">Guardar ruta</button>
       </div>
+    </div>
+  </div>
+
+  <div class="modal modal--replacement hidden" id="replacement-modal" role="dialog" aria-modal="true" aria-labelledby="replacement-title">
+    <div class="modal__box modal__box--replacement">
+      <div class="modal__head">
+        <h2 id="replacement-title">Elige una versión disponible</h2>
+        <button class="icon-btn" id="replacement-close" aria-label="Cerrar">${icon("X", 15)}</button>
+      </div>
+      <p class="modal__text">La publicación original no está disponible. Estas opciones coinciden en título, artistas y duración, y ya tienen audio reproducible.</p>
+      <div class="replacement-list" id="replacement-list"></div>
     </div>
   </div>
 `;
@@ -2568,6 +2579,40 @@ function trapNpFocus(event: KeyboardEvent) {
   }
 }
 
+let alternativePrompt: { original: Track; alternatives: StreamAlternative[] } | null = null;
+
+function renderAlternativePrompt() {
+  const list = $<HTMLDivElement>("#replacement-list");
+  if (!alternativePrompt) {
+    list.innerHTML = "";
+    return;
+  }
+  list.innerHTML = alternativePrompt.alternatives.map((alternative, index) => {
+    const track = alternative.track;
+    return `<button class="replacement-option" data-replacement="${index}">
+      <img ${coverAttrs(track, 56)} alt="" />
+      <span class="replacement-option__body">
+        <strong class="replacement-option__title">${escapeHtml(track.title)}</strong>
+        <span class="replacement-option__artist">${escapeHtml(track.artist)}</span>
+        <span class="replacement-option__album">${escapeHtml(track.album || "Sin álbum")}</span>
+      </span>
+      <span class="replacement-option__duration">${escapeHtml(track.duration)}</span>
+    </button>`;
+  }).join("");
+  list.querySelectorAll<HTMLButtonElement>("[data-replacement]").forEach((button) => {
+    button.onclick = () => {
+      const choice = alternativePrompt?.alternatives[Number(button.dataset.replacement)];
+      const original = alternativePrompt?.original;
+      if (!choice || !original) return;
+      closeTopModal();
+      alternativePrompt = null;
+      player.useAlternative(original, choice);
+      showToast("Versión disponible seleccionada", "success");
+      void player.playAt(player.currentIndex, true);
+    };
+  });
+}
+
 const modalStack: { modal: HTMLElement; opener: HTMLElement }[] = [];
 
 function modalFocusable(modal: HTMLElement): HTMLElement[] {
@@ -3285,7 +3330,9 @@ function bindEvents() {
       return;
     }
     if (modalStack.length && event.key === "Escape") {
+      const closingReplacement = modalStack[modalStack.length - 1]?.modal.id === "replacement-modal";
       closeTopModal();
+      if (closingReplacement) alternativePrompt = null;
       return;
     }
     if (modalStack.length && event.key === "Tab") {
@@ -3407,6 +3454,18 @@ async function start() {
     ? "Cuenta conectada"
     : "Sin iniciar sesión";
   player.onRecovery = (detail) => debug("stream:recover", detail);
+  player.onAlternativeSearch = (track) => showToast(`Buscando otra versión de ${track.title}…`);
+  player.onAlternatives = (detail) => {
+    if (npViewOpen) closeNowPlaying();
+    alternativePrompt = detail;
+    renderAlternativePrompt();
+    openModal("#replacement-modal", $<HTMLButtonElement>("#btn-play"));
+  };
+  $<HTMLButtonElement>("#replacement-close").onclick = () => {
+    closeTopModal();
+    alternativePrompt = null;
+    showToast("No se cambió la versión", "info");
+  };
   player.onChange(renderPlayer);
   player.onTrackChange((track) => {
     closeArtistPicker();

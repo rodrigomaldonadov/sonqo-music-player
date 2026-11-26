@@ -26,6 +26,11 @@ export interface StreamCacheEntry {
   at: number;
 }
 
+export interface StreamAlternative {
+  track: Track;
+  url: string;
+}
+
 export interface TransitionPlan {
   crossfadeMs: number;
   transitionAt: number;

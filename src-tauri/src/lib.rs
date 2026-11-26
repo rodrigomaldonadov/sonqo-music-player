@@ -213,6 +213,23 @@ async fn resolve_stream(app: AppHandle, id: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn find_alternatives(
+    app: AppHandle,
+    video_id: String,
+    title: String,
+    artist: String,
+    duration: String,
+    album: Option<String>,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let album = album.unwrap_or_default();
+        run_bridge(&app, &["alternatives", &video_id, &title, &artist, &duration, &album])
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn update_ytdlp(app: AppHandle, force: Option<bool>) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut args = vec!["update"];
@@ -568,6 +585,7 @@ pub fn run() {
             set_cookies,
             search,
             resolve_stream,
+            find_alternatives,
             update_ytdlp,
             backup_export,
             backup_import,

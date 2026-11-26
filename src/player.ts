@@ -1,8 +1,29 @@
 import { api } from "./api";
-import type { ListeningStats, PersistedState, StreamCacheEntry, Track, TransitionPlan } from "./types";
+import type { ListeningStats, PersistedState, StreamAlternative, StreamCacheEntry, Track, TransitionPlan } from "./types";
 
 type Listener = () => void;
 const TRANSITION_STORAGE_KEY = "ytm.transitionPlans.v2";
+const ALIAS_STORAGE_KEY = "ytm.trackAliases.v1";
+
+function normalizedKey(value: string): string {
+  return value.normalize("NFKD").toLowerCase().replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, "");
+}
+
+function isTrack(value: unknown): value is Track {
+  if (!value || typeof value !== "object") return false;
+  const track = value as Partial<Track>;
+  return typeof track.id === "string" && typeof track.title === "string" && typeof track.artist === "string";
+}
+
+function loadTrackAliases(): Map<string, Track> {
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(ALIAS_STORAGE_KEY) ?? "{}");
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return new Map();
+    return new Map(Object.entries(raw).filter((entry): entry is [string, Track] => isTrack(entry[1])));
+  } catch {
+    return new Map();
+  }
+}
 
 function isTransitionPlan(value: unknown): value is TransitionPlan {
   if (!value || typeof value !== "object") return false;
@@ -53,6 +74,9 @@ export class Player {
   private error: string | null = null;
   private loading = false;
   private streamCache = new Map<string, StreamCacheEntry>();
+  private aliases = loadTrackAliases();
+  private alternativePending = new Set<string>();
+  private alternativeAttempts = new Map<string, number>();
   private pending = new Map<string, Promise<string>>();
   private preloadCache = new Map<string, HTMLAudioElement>();
   private preloadPending = new Map<string, Promise<void>>();
@@ -72,6 +96,8 @@ export class Player {
   private recovering = false;
   private recoverAttempts = 0;
   onRecovery: ((detail: { id: string; attempt: number; ok: boolean; at: number }) => void) | null = null;
+  onAlternativeSearch: ((track: Track) => void) | null = null;
+  onAlternatives: ((detail: { original: Track; alternatives: StreamAlternative[] }) => void) | null = null;
   private listeners = new Set<Listener>();
   private trackChangeHandler: ((track: Track) => void) | null = null;
 
@@ -90,7 +116,8 @@ export class Player {
 
   async init() {
     const state: PersistedState = await api.getState();
-    this.queue = state.queue ?? [];
+    this.queue = (state.queue ?? []).map((track) => this.aliases.get(track.id) ?? track);
+    this.recent = (state.recent ?? []).map((track) => this.aliases.get(track.id) ?? track);
     this.index = state.currentIndex ?? -1;
     this.seen = new Set(this.queue.map((track) => track.id));
     const crossfadeMode = state.crossfadeMode ?? "auto";
@@ -105,7 +132,6 @@ export class Player {
     this.audio.playbackRate = this.rate;
     this.stats = state.listeningStats ?? { items: {}, weeks: {}, years: {} };
     this.cookiesPath = state.cookiesPath ?? null;
-    this.recent = state.recent ?? [];
     const now = Math.floor(Date.now() / 1000);
     for (const [id, entry] of Object.entries(state.streamCache ?? {})) {
       if (entry?.url && now - entry.at < 18_000) this.streamCache.set(id, entry);
@@ -408,6 +434,87 @@ export class Player {
     return task;
   }
 
+  private isUnavailableError(error: unknown): boolean {
+    const message = error instanceof Error ? error.message : String(error);
+    return ["no está disponible", "es privado", "exclusivo para miembros", "restricción de edad"]
+      .some((marker) => message.includes(marker));
+  }
+
+  private saveAliases() {
+    try {
+      localStorage.setItem(ALIAS_STORAGE_KEY, JSON.stringify(Object.fromEntries(this.aliases)));
+    } catch {
+      // La sustitución sigue funcionando aunque el almacenamiento local no esté disponible.
+    }
+  }
+
+  private applyAlternative(original: Track, replacement: Track) {
+    this.aliases.set(original.id, replacement);
+    this.saveAliases();
+    this.queue = this.queue.map((track) => track.id === original.id ? replacement : track);
+    this.recent = this.recent.map((track) => track.id === original.id ? replacement : track);
+    this.seen.delete(original.id);
+    this.seen.add(replacement.id);
+    this.streamCache.delete(original.id);
+    this.pending.delete(original.id);
+    this.preloadPending.delete(original.id);
+    this.preloadCache.get(original.id)?.pause();
+    this.preloadCache.delete(original.id);
+    this.persist();
+    this.emit();
+  }
+
+  useAlternative(original: Track, alternative: StreamAlternative) {
+    this.streamCache.set(alternative.track.id, { url: alternative.url, at: Math.floor(Date.now() / 1000) });
+    this.error = null;
+    this.applyAlternative(original, alternative.track);
+  }
+
+  private async recoverAlternative(track: Track, seq: number): Promise<"retry" | "handled" | "none"> {
+    const aliased = this.aliases.get(track.id);
+    if (aliased) {
+      this.applyAlternative(track, aliased);
+      return "retry";
+    }
+    if (this.alternativePending.has(track.id)) return "none";
+    if ((this.alternativeAttempts.get(track.id) ?? 0) >= 2) return "none";
+    this.alternativePending.add(track.id);
+    this.alternativeAttempts.set(track.id, (this.alternativeAttempts.get(track.id) ?? 0) + 1);
+    this.loading = true;
+    this.error = null;
+    this.onAlternativeSearch?.(track);
+    this.emit();
+    try {
+      const alternatives = await api.findAlternatives(track.id, track.title, track.artist, track.duration, track.album ?? null);
+      if (seq !== this.playSeq || this.current?.id !== track.id) return "none";
+      if (!alternatives.length) {
+        this.error = "No se encontró otra versión reproducible de esta canción.";
+        return "handled";
+      }
+      let choice = alternatives.length === 1 ? alternatives[0] : undefined;
+      if (!choice && track.album) {
+        const albumKey = normalizedKey(track.album);
+        const sameAlbum = alternatives.filter((alternative) => normalizedKey(alternative.track.album ?? "") === albumKey);
+        if (sameAlbum.length === 1) choice = sameAlbum[0];
+      }
+      if (choice) {
+        this.streamCache.set(choice.track.id, { url: choice.url, at: Math.floor(Date.now() / 1000) });
+        this.applyAlternative(track, choice.track);
+        return "retry";
+      }
+      this.error = "Hay varias versiones disponibles. Elige una para continuar.";
+      this.onAlternatives?.({ original: track, alternatives });
+      return "handled";
+    } catch {
+      if (seq === this.playSeq) this.error = "No se pudo buscar otra versión de esta canción.";
+      return "handled";
+    } finally {
+      this.alternativePending.delete(track.id);
+      this.loading = false;
+      this.emit();
+    }
+  }
+
   /** Una URL de googlevideo caduca: se resuelve de nuevo y se continúa en el mismo segundo. */
   private async recoverStream() {
     const track = this.current;
@@ -621,7 +728,20 @@ export class Player {
     this.trimQueue();
     this.emit();
     try {
-      const url = await this.resolve(track.id);
+      let url: string;
+      try {
+        url = await this.resolve(track.id);
+      } catch (error) {
+        if (!this.isUnavailableError(error)) throw error;
+        const recovery = await this.recoverAlternative(track, seq);
+        if (recovery === "retry") {
+          previous?.pause();
+          void this.playAt(this.index, true);
+          return;
+        }
+        if (recovery === "handled") return;
+        throw error;
+      }
       await new Promise<void>((ready) => {
         const preload = this.preloadCache.get(track.id) ?? new Audio(url);
         if (!this.preloadCache.has(track.id)) {
