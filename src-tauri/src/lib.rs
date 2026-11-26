@@ -77,6 +77,8 @@ pub struct PersistedState {
     pub listening_stats: Option<serde_json::Value>,
     #[serde(default)]
     pub normalization_lufs: Option<f64>,
+    #[serde(default)]
+    pub crossfade_mode: Option<serde_json::Value>,
 }
 
 fn state_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -294,6 +296,13 @@ async fn lyrics(app: AppHandle, id: String) -> Result<Lyrics, String> {
 #[tauri::command]
 async fn track_loudness(app: AppHandle, id: String) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || run_bridge(&app, &["loudness", &id]))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn analyze_transition(app: AppHandle, id: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || run_bridge(&app, &["transition", &id]))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -548,6 +557,7 @@ pub fn run() {
             liked,
             lyrics,
             track_loudness,
+            analyze_transition,
             rate_track,
             suggestions,
             account_action,

@@ -1,7 +1,31 @@
 import { api } from "./api";
-import type { ListeningStats, PersistedState, StreamCacheEntry, Track } from "./types";
+import type { ListeningStats, PersistedState, StreamCacheEntry, Track, TransitionPlan } from "./types";
 
 type Listener = () => void;
+const TRANSITION_STORAGE_KEY = "ytm.transitionPlans.v1";
+
+function isTransitionPlan(value: unknown): value is TransitionPlan {
+  if (!value || typeof value !== "object") return false;
+  const plan = value as Partial<TransitionPlan>;
+  return [3000, 6000, 9000].includes(plan.crossfadeMs ?? 0) &&
+    typeof plan.transitionAt === "number" && Number.isFinite(plan.transitionAt) && plan.transitionAt >= 0 &&
+    typeof plan.duration === "number" && Number.isFinite(plan.duration) && plan.duration > 0 &&
+    plan.transitionAt <= plan.duration;
+}
+
+function loadTransitionPlans(): Map<string, TransitionPlan> {
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(TRANSITION_STORAGE_KEY) ?? "{}");
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return new Map();
+    const plans = new Map<string, TransitionPlan>();
+    for (const [id, plan] of Object.entries(raw)) {
+      if (isTransitionPlan(plan)) plans.set(id, plan);
+    }
+    return plans;
+  } catch {
+    return new Map();
+  }
+}
 
 function weekNumber(date: Date): number {
   const target = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
@@ -15,6 +39,7 @@ export class Player {
   readonly audio = new Audio();
   private queue: Track[] = [];
   private recent: Track[] = [];
+  private seen = new Set<string>();
   private index = -1;
   private volume = 0.8;
   private normalizationLufs: number | null = -16;
@@ -28,11 +53,17 @@ export class Player {
   private loading = false;
   private streamCache = new Map<string, StreamCacheEntry>();
   private pending = new Map<string, Promise<string>>();
+  private preloadCache = new Map<string, HTMLAudioElement>();
+  private preloadPending = new Map<string, Promise<void>>();
   private shuffle = false;
   private repeat: "off" | "all" | "one" = "off";
+  private endless = true;
   private sleepTimer: number | undefined;
   private sleepEndsAt = 0;
-  private crossfadeMs = 3000;
+  private crossfadeMs = 6000;
+  private crossfadeMode: "auto" | number = "auto";
+  private transitionPlans = loadTransitionPlans();
+  private pendingTransitions = new Map<string, Promise<void>>();
   private transitionArmed = false;
   private outgoing: HTMLAudioElement | null = null;
   private playSeq = 0;
@@ -60,6 +91,12 @@ export class Player {
     const state: PersistedState = await api.getState();
     this.queue = state.queue ?? [];
     this.index = state.currentIndex ?? -1;
+    this.seen = new Set(this.queue.map((track) => track.id));
+    const crossfadeMode = state.crossfadeMode ?? "auto";
+    this.crossfadeMode = crossfadeMode === "auto" || (typeof crossfadeMode === "number" && crossfadeMode >= 0 && crossfadeMode <= 9000)
+      ? crossfadeMode
+      : "auto";
+    if (typeof this.crossfadeMode === "number") this.crossfadeMs = this.crossfadeMode;
     this.volume = typeof state.volume === "number" ? state.volume : 0.8;
     this.normalizationLufs = state.normalizationLufs === undefined ? -16 : state.normalizationLufs;
     const rate = state.playbackRate ?? 1;
@@ -120,18 +157,81 @@ export class Player {
     return this.repeat;
   }
   get crossfade(): number {
-    return this.crossfadeMs;
+    if (this.crossfadeMode !== "auto") return this.crossfadeMode;
+    return this.currentTransition?.crossfadeMs ?? this.crossfadeMs;
+  }
+
+  get crossfadeSetting(): "auto" | number {
+    return this.crossfadeMode;
+  }
+
+  get currentTransition(): TransitionPlan | null {
+    const id = this.current?.id;
+    return id ? this.transitionPlans.get(id) ?? null : null;
+  }
+
+  get isAnalyzingTransition(): boolean {
+    const id = this.current?.id;
+    return Boolean(id && this.pendingTransitions.has(id));
   }
 
   cycleCrossfade() {
-    this.crossfadeMs =
-      this.crossfadeMs === 0 ? 3000 : this.crossfadeMs === 3000 ? 6000 : this.crossfadeMs === 6000 ? 9000 : 0;
+    if (this.crossfadeMode === "auto") this.crossfadeMode = 0;
+    else if (this.crossfadeMode === 0) this.crossfadeMode = 3000;
+    else if (this.crossfadeMode === 3000) this.crossfadeMode = 6000;
+    else if (this.crossfadeMode === 6000) this.crossfadeMode = 9000;
+    else this.crossfadeMode = "auto";
+    if (typeof this.crossfadeMode === "number") this.crossfadeMs = this.crossfadeMode;
+    else this.crossfadeMs = 6000;
+    this.persist();
     this.emit();
   }
 
   setCrossfade(milliseconds: number) {
-    this.crossfadeMs = Math.max(0, Math.min(9000, milliseconds));
+    this.crossfadeMode = Math.max(0, Math.min(9000, milliseconds));
+    this.crossfadeMs = this.crossfadeMode;
+    this.persist();
     this.emit();
+  }
+
+  setAutoCrossfade() {
+    this.crossfadeMode = "auto";
+    this.crossfadeMs = 6000;
+    if (this.current) void this.analyzeTransition(this.current);
+    this.persist();
+    this.emit();
+  }
+
+  private saveTransitionPlans() {
+    try {
+      localStorage.setItem(TRANSITION_STORAGE_KEY, JSON.stringify(Object.fromEntries(this.transitionPlans)));
+    } catch {
+      // El análisis en memoria sigue funcionando aunque el almacenamiento esté lleno.
+    }
+  }
+
+  analyzeTransition(track: Track) {
+    if (this.crossfadeMode !== "auto" || this.transitionPlans.has(track.id)) return Promise.resolve();
+    const pending = this.pendingTransitions.get(track.id);
+    if (pending) return pending;
+    const task = api.analyzeTransition(track.id)
+      .then((plan) => {
+        if (!isTransitionPlan(plan)) return;
+        this.transitionPlans.set(track.id, plan);
+        if (this.transitionPlans.size > 150) {
+          const oldest = this.transitionPlans.keys().next().value;
+          if (oldest) this.transitionPlans.delete(oldest);
+        }
+        this.saveTransitionPlans();
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        this.pendingTransitions.delete(track.id);
+        this.emit();
+      });
+    this.pendingTransitions.set(track.id, task);
+    this.emit();
+    return task;
   }
 
   setRepeat(mode: "off" | "all" | "one") {
@@ -156,11 +256,14 @@ export class Player {
   }
 
   private maybeTransition() {
-    if (!this.crossfadeMs || this.loading || this.transitionArmed) return;
+    if (!this.crossfade || this.loading || this.transitionArmed) return;
     const duration = this.audio.duration;
     if (!Number.isFinite(duration) || duration <= 0) return;
-    const lead = Math.max(0.12, this.crossfadeMs / 1000);
-    if (this.audio.currentTime >= duration - lead - 0.1) {
+    const lead = Math.max(0.12, this.crossfade / 1000);
+    const transitionAt = this.crossfadeMode === "auto"
+      ? this.currentTransition?.transitionAt ?? duration - lead - 0.1
+      : duration - lead - 0.1;
+    if (this.audio.currentTime >= transitionAt) {
       this.transitionArmed = true;
       void this.next(true);
     }
@@ -186,13 +289,25 @@ export class Player {
 
   async playQueue(tracks: Track[], index = 0) {
     this.queue = tracks;
+    this.seen = new Set(tracks.map((track) => track.id));
+    this.endless = true;
     await this.playAt(index);
+  }
+
+  async playRadio(track: Track) {
+    this.queue = [track];
+    this.seen = new Set([track.id]);
+    this.endless = true;
+    this.repeat = "all";
+    await this.playAt(0);
   }
 
   async playSession(tracks: Track[]) {
     if (!tracks.length) return;
     const keepIndex = this.audio.src ? tracks.findIndex((track) => track.id === this.current?.id) : -1;
     this.queue = tracks;
+    this.seen = new Set(tracks.map((track) => track.id));
+    this.endless = true;
     if (keepIndex >= 0) {
       this.index = keepIndex;
       this.transitionArmed = false;
@@ -203,6 +318,7 @@ export class Player {
       return;
     }
     await this.playQueue(tracks, 0);
+    this.endless = true;
   }
 
   private resolve(id: string, force = false): Promise<string> {
@@ -287,6 +403,7 @@ export class Player {
 
   addToQueue(track: Track) {
     this.queue.push(track);
+    this.seen.add(track.id);
     this.persist();
     this.emit();
   }
@@ -298,6 +415,7 @@ export class Player {
     } else {
       this.queue.splice(this.index + 1, 0, track);
     }
+    this.seen.add(track.id);
     this.persist();
     this.emit();
   }
@@ -317,23 +435,75 @@ export class Player {
     this.emit();
   }
 
-  appendSuggestions(tracks: Track[]) {
+  appendSuggestions(tracks: Track[]): number {
     const known = new Set(this.queue.map((track) => track.id));
     let added = 0;
     for (const track of tracks) {
-      if (known.has(track.id) || added >= 10) continue;
+      if (known.has(track.id) || this.seen.has(track.id) || added >= 15) continue;
       this.queue.push(track);
       known.add(track.id);
+      this.seen.add(track.id);
       added += 1;
     }
     if (added) {
       this.persist();
       this.emit();
     }
+    return added;
   }
 
   needsSuggestions(): boolean {
-    return this.index >= 0 && this.queue.length - this.index <= 4;
+    return this.index >= 0 && this.queue.length - this.index <= 12;
+  }
+
+  upcomingCount(): number {
+    return this.index < 0 ? this.queue.length : Math.max(0, this.queue.length - this.index - 1);
+  }
+
+  isSeen(id: string): boolean {
+    return this.seen.has(id);
+  }
+
+  private trimQueue() {
+    if (!this.endless || this.index <= 20) return;
+    const drop = this.index - 20;
+    this.queue.splice(0, drop);
+    this.index -= drop;
+  }
+
+  private preloadTrack(track: Track) {
+    if (!track || this.preloadCache.has(track.id) || this.preloadPending.has(track.id)) return;
+    const task = this.resolve(track.id)
+      .then((url) => new Promise<void>((resolve) => {
+        const audio = new Audio();
+        audio.preload = "auto";
+        let settled = false;
+        let timer = 0;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timer);
+          audio.removeEventListener("canplay", finish);
+          audio.removeEventListener("error", finish);
+          resolve();
+        };
+        timer = window.setTimeout(finish, 5000);
+        audio.addEventListener("canplay", finish, { once: true });
+        audio.addEventListener("error", finish, { once: true });
+        audio.src = url;
+        audio.load();
+        this.preloadCache.set(track.id, audio);
+        if (this.preloadCache.size > 6) {
+          const oldest = this.preloadCache.keys().next().value;
+          if (oldest && oldest !== track.id) {
+            this.preloadCache.get(oldest)?.pause();
+            this.preloadCache.delete(oldest);
+          }
+        }
+      }))
+      .catch(() => undefined)
+      .finally(() => this.preloadPending.delete(track.id));
+    this.preloadPending.set(track.id, task);
   }
 
   reorderQueue(from: number, to: number) {
@@ -349,9 +519,10 @@ export class Player {
 
   prefetchNext() {
     if (this.index < 0 || this.queue.length < 2) return;
-    for (let offset = 1; offset <= 2; offset += 1) {
+    for (let offset = 1; offset <= 3; offset += 1) {
       const track = this.queue[(this.index + offset) % this.queue.length];
-      void this.resolve(track.id).catch(() => undefined);
+      this.preloadTrack(track);
+      if (offset === 1) void this.analyzeTransition(track);
     }
   }
 
@@ -361,8 +532,9 @@ export class Player {
     const seq = ++this.playSeq;
     if (force) this.streamCache.delete(track.id);
     const wasPlaying = !this.audio.paused && !this.audio.ended && Boolean(this.audio.src);
+    const fadeMs = this.crossfade;
     let previous: HTMLAudioElement | null = null;
-    if (wasPlaying && this.crossfadeMs > 0) {
+    if (wasPlaying && fadeMs > 0) {
       previous = new Audio(this.audio.src);
       previous.currentTime = this.audio.currentTime;
       previous.volume = this.audio.volume;
@@ -385,17 +557,34 @@ export class Player {
     this.loudnessLkfs = null;
     this.applyVolume();
     void this.loadLoudness(track, seq);
+    void this.analyzeTransition(track);
     this.trackChangeHandler?.(track);
     this.recent = [track, ...this.recent.filter((item) => item.id !== track.id)].slice(0, 20);
+    this.trimQueue();
     this.emit();
     try {
       const url = await this.resolve(track.id);
       await new Promise<void>((ready) => {
-        const preload = new Audio(url);
-        preload.preload = "auto";
-        preload.oncanplay = () => ready();
-        preload.onerror = () => ready();
-        window.setTimeout(() => ready(), 900);
+        const preload = this.preloadCache.get(track.id) ?? new Audio(url);
+        if (!this.preloadCache.has(track.id)) {
+          preload.preload = "auto";
+          preload.src = url;
+          preload.load();
+        }
+        if (preload.readyState >= 3) {
+          ready();
+          return;
+        }
+        let timer = 0;
+        const finish = () => {
+          window.clearTimeout(timer);
+          preload.removeEventListener("canplay", finish);
+          preload.removeEventListener("error", finish);
+          ready();
+        };
+        preload.addEventListener("canplay", finish, { once: true });
+        preload.addEventListener("error", finish, { once: true });
+        timer = window.setTimeout(finish, 1200);
       });
       if (seq !== this.playSeq) {
         previous?.pause();
@@ -407,7 +596,7 @@ export class Player {
       this.audio.volume = previous ? 0 : targetVolume;
       await this.audio.play();
       if (previous) {
-        const duration = Math.max(120, this.crossfadeMs);
+        const duration = Math.max(120, fadeMs);
         this.fade(this.audio, 0, targetVolume, duration);
         this.fade(previous, previous.volume, 0, duration, () => {
           previous?.pause();
@@ -454,7 +643,7 @@ export class Player {
       void this.playAt(next);
       return;
     }
-    if (this.index + 1 >= this.queue.length && auto && this.repeat === "off") {
+    if (this.index + 1 >= this.queue.length && auto && this.repeat === "off" && !this.endless) {
       this.audio.pause();
       return;
     }
@@ -570,6 +759,7 @@ export class Player {
       streamCache: Object.fromEntries(this.streamCache),
       playbackRate: this.rate,
       normalizationLufs: this.normalizationLufs,
+      crossfadeMode: this.crossfadeMode,
       listeningStats: this.stats,
     });
   }

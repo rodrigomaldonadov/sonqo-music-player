@@ -20,6 +20,14 @@ export interface StreamCacheEntry {
   at: number;
 }
 
+export interface TransitionPlan {
+  crossfadeMs: number;
+  transitionAt: number;
+  duration: number;
+  analyzed: boolean;
+  outroStart?: number | null;
+}
+
 export interface PersistedState {
   queue: Track[];
   currentIndex: number;
@@ -29,6 +37,7 @@ export interface PersistedState {
   streamCache?: Record<string, StreamCacheEntry>;
   playbackRate?: number | null;
   normalizationLufs?: number | null;
+  crossfadeMode?: "auto" | number | null;
   listeningStats?: ListeningStats | null;
 }
 

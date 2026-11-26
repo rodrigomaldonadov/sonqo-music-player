@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { Lyrics, PersistedState, Playlist, Track } from "./types";
+import type { Lyrics, PersistedState, Playlist, Track, TransitionPlan } from "./types";
 
 export const api = {
   search: (query: string) => invoke<Track[]>("search", { query }),
@@ -18,6 +18,7 @@ export const api = {
   liked: () => invoke<Track[]>("liked"),
   lyrics: (id: string) => invoke<Lyrics>("lyrics", { id }),
   trackLoudness: (id: string) => invoke<{ loudnessLkfs: number | null }>("track_loudness", { id }),
+  analyzeTransition: (id: string) => invoke<TransitionPlan>("analyze_transition", { id }),
   rateTrack: (id: string, rating: "like" | "dislike" | "remove") =>
     invoke<string>("account_action", { action: rating, videoId: id }).then((raw) => {
       const result = JSON.parse(raw) as { error?: string };

@@ -9,12 +9,15 @@ Comandos:
   liked [cookies_path]              -> JSON array de Me gusta
   lyrics <video_id> [cookies_path]  -> JSON {"lyrics": ..., "source": ..., "synced": ...}
   loudness <video_id> [cookies_path] -> JSON {"loudnessLkfs": number|null}
+  transition <video_id> [cookies_path] -> JSON {"crossfadeMs": 3000|6000|9000, "transitionAt": number, "duration": number}
   rate <video_id> <like|dislike|remove> [cookies_path] -> JSON {"ok": true}
   update [force]                    -> JSON {"updated": bool, "version": "..."}
   login <cookies_output_path>       -> (legado) abre Chrome y guarda cookies
 """
 
+import array
 import json
+import math
 import os
 import subprocess
 import sys
@@ -316,6 +319,102 @@ def loudness(video_id, cookies):
     return {"loudnessLkfs": round(median(values), 2) if values else None}
 
 
+def _percentile(values, ratio):
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, max(0, int(len(ordered) * ratio)))]
+
+
+def transition(video_id, cookies):
+    """Analiza solo los últimos segundos del stream para ubicar el outro.
+
+    No escribe archivos de audio: FFmpeg devuelve PCM por stdout y se descarta
+    después de medir energía. Si el análisis falla, devuelve una mezcla segura.
+    """
+    data = _client(cookies).get_song(video_id)
+    details = data.get("videoDetails") or {}
+    duration = int(details.get("lengthSeconds") or 0)
+    if duration <= 0:
+        formats = (data.get("streamingData") or {}).get("adaptiveFormats") or []
+        durations = [int(item.get("approxDurationMs") or 0) for item in formats]
+        duration = int(max(durations, default=0) / 1000)
+    fallback_ms = 3000 if duration < 150 else 6000
+    fallback = {
+        "crossfadeMs": fallback_ms,
+        "transitionAt": round(max(0, duration - fallback_ms / 1000), 2),
+        "duration": duration,
+        "analyzed": False,
+        "outroStart": None,
+    }
+    if duration < 12:
+        return fallback
+    try:
+        import imageio_ffmpeg
+
+        url = stream(video_id, cookies)["url"]
+        tail = min(20.0, float(duration))
+        start = max(0.0, duration - tail)
+        sample_rate = 8000
+        window_samples = int(sample_rate * 0.25)
+        cmd = [
+            imageio_ffmpeg.get_ffmpeg_exe(),
+            "-hide_banner",
+            "-loglevel", "error",
+            "-nostdin",
+            "-ss", f"{start:.3f}",
+            "-i", url,
+            "-t", f"{tail:.3f}",
+            "-vn",
+            "-ac", "1",
+            "-ar", str(sample_rate),
+            "-f", "s16le",
+            "-acodec", "pcm_s16le",
+            "pipe:1",
+        ]
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+        proc = subprocess.run(cmd, capture_output=True, timeout=35, creationflags=flags)
+        if proc.returncode != 0 or len(proc.stdout) < window_samples * 8:
+            return fallback
+        samples = array.array("h")
+        samples.frombytes(proc.stdout[: len(proc.stdout) - len(proc.stdout) % 2])
+        if sys.byteorder != "little":
+            samples.byteswap()
+        rms = []
+        for offset in range(0, len(samples) - window_samples + 1, window_samples):
+            chunk = samples[offset : offset + window_samples]
+            rms.append(math.sqrt(sum(value * value for value in chunk) / len(chunk)) / 32768.0)
+        if len(rms) < 16:
+            return fallback
+        active = median(rms[: max(4, len(rms) // 2)])
+        noise = _percentile(rms, 0.1)
+        threshold = max(0.002, noise * 1.8, active * 0.32)
+        outro_index = None
+        search_start = max(0, len(rms) - int(15 / 0.25))
+        for index in range(search_start, len(rms) - 7):
+            if all(value < threshold for value in rms[index : index + 8]):
+                outro_index = index
+                break
+        if outro_index is None:
+            crossfade_ms = fallback_ms
+            transition_at = duration - crossfade_ms / 1000
+            outro_start = None
+        else:
+            outro_start = start + outro_index * 0.25
+            outro_length = duration - outro_start
+            crossfade_ms = 9000 if outro_length >= 8.5 else 6000 if outro_length >= 5.5 else 3000
+            transition_at = duration - crossfade_ms / 1000
+        return {
+            "crossfadeMs": crossfade_ms,
+            "transitionAt": round(max(0, min(duration - 0.5, transition_at)), 2),
+            "duration": duration,
+            "analyzed": True,
+            "outroStart": round(outro_start, 2) if outro_start is not None else None,
+        }
+    except Exception:
+        return fallback
+
+
 def rate(video_id, rating, cookies):
     if not cookies:
         raise RuntimeError("Inicia sesión para valorar canciones")
@@ -437,6 +536,8 @@ def main():
             result = lyrics(args[0], cookies)
         elif command == "loudness":
             result = loudness(args[0], cookies)
+        elif command == "transition":
+            result = transition(args[0], cookies)
         elif command == "rate":
             result = rate(args[0], args[1], cookies)
         elif command == "suggestions":

@@ -116,7 +116,7 @@ let suggestTimer = 0;
 let suggestIndex = -1;
 let djSessionActive = false;
 let djSessionBusy = false;
-let djSessionPrevious: { crossfade: number; repeat: "off" | "all" | "one" } | null = null;
+let djSessionPrevious: { crossfade: "auto" | number; repeat: "off" | "all" | "one" } | null = null;
 const RECENT_QUERIES_KEY = "ytm.recentQueries";
 
 function recentQueries(): string[] {
@@ -316,7 +316,15 @@ function renderDj() {
   const rate = $<HTMLSelectElement>("#dj-rate");
   const crossfade = $<HTMLSelectElement>("#dj-crossfade");
   rate.value = String(player.playbackRateValue);
-  crossfade.value = String(player.crossfade);
+  crossfade.value = String(player.crossfadeSetting);
+  const plan = player.currentTransition;
+  setText($("#dj-crossfade-status"), player.crossfadeSetting !== "auto"
+    ? `Mezcla fija: ${player.crossfade / 1000} s`
+    : player.isAnalyzingTransition
+      ? "Analizando el final de la canción…"
+      : plan
+        ? `Mezcla automática: ${plan.crossfadeMs / 1000} s · cambio a ${formatTime(plan.transitionAt)}`
+        : "Mezcla automática: 6 s");
 }
 
 function setLoopPoint(point: "in" | "out") {
@@ -424,7 +432,8 @@ function stopDjSession(notify = true) {
   const previous = djSessionPrevious;
   djSessionPrevious = null;
   if (previous) {
-    player.setCrossfade(previous.crossfade);
+    if (previous.crossfade === "auto") player.setAutoCrossfade();
+    else player.setCrossfade(previous.crossfade);
     player.setRepeat(previous.repeat);
   }
   renderDjSession();
@@ -445,10 +454,10 @@ async function startDjSession() {
   }
   djSessionBusy = true;
   djSessionActive = true;
-  djSessionPrevious = { crossfade: player.crossfade, repeat: player.repeatMode };
-  player.setCrossfade(Math.max(3000, player.crossfade));
+  djSessionPrevious = { crossfade: player.crossfadeSetting, repeat: player.repeatMode };
+  resetRecommendations();
+  player.setAutoCrossfade();
   player.setRepeat("all");
-  lastSuggestionId = "";
   renderDjSession();
   debug("dj:start", { tracks: seeds.length, crossfade: player.crossfade });
   try {
@@ -456,7 +465,7 @@ async function startDjSession() {
     if (!player.isPlaying) throw new Error(player.lastError ?? "No se pudo iniciar la reproducción");
     renderQueue();
     void ensureSuggestions(player.current!);
-    showToast(`DJ iniciado · mezcla de ${player.crossfade / 1000} s`, "success");
+    showToast("DJ iniciado · mezcla automática", "success");
   } catch (error) {
     stopDjSession(false);
     showToast(`No se pudo iniciar DJ: ${error instanceof Error ? error.message : String(error)}`, "error");
@@ -731,7 +740,8 @@ app.innerHTML = `
         </section>
         <section class="dj-section">
           <h3>Crossfade</h3>
-          <select class="progress-style" id="dj-crossfade"><option value="0">Desactivado</option><option value="3000">3 s</option><option value="6000">6 s</option><option value="9000">9 s</option></select>
+          <select class="progress-style" id="dj-crossfade"><option value="auto">Automática (analiza canción)</option><option value="0">Desactivado</option><option value="3000">3 s</option><option value="6000">6 s</option><option value="9000">9 s</option></select>
+          <p class="modal__text" id="dj-crossfade-status">Mezcla automática: 6 s</p>
         </section>
       </div>
       <p class="modal__text">El ecualizador real requiere procesamiento de audio y no está disponible con el stream actual.</p>
@@ -892,11 +902,11 @@ function bindTrackRows(root: ParentNode) {
       const index = Number(row.dataset.index);
       const button = row.querySelector<HTMLButtonElement>("[data-play]");
       if (button) button.onclick = () => {
-        debug("play:queue", { list: (scope as HTMLElement).dataset.list ?? "results", index, id: list[index]?.id ?? null });
-        void player.playQueue(list, index);
+        debug("play:radio", { list: (scope as HTMLElement).dataset.list ?? "results", index, id: list[index]?.id ?? null });
+        playIndependent(list[index]);
       };
       row.ondblclick = (event) => {
-        if (!(event.target as HTMLElement).closest("button")) void player.playQueue(list, index);
+        if (event.button === 0 && !(event.target as HTMLElement).closest("button")) playIndependent(list[index]);
       };
       const artistLink = row.querySelector<HTMLButtonElement>("[data-artist-link]");
       if (artistLink) artistLink.onclick = (event) => {
@@ -949,17 +959,140 @@ function applyColors(target: HTMLElement, url: string, global = false) {
   });
 }
 
-let lastSuggestionId = "";
-async function ensureSuggestions(track: Track) {
-  if (!player.needsSuggestions() || lastSuggestionId === track.id) return;
-  lastSuggestionId = track.id;
-  try {
-    const tracks = await api.suggestions(track.id);
-    if (player.current?.id === track.id) player.appendSuggestions(tracks);
-    debug("suggestions:ok", { id: track.id, count: tracks.length });
-  } catch (err) {
-    debug("suggestions:error", { id: track.id, error: String(err) });
+let recommendationPool: Track[] = [];
+let recommendationBusy = false;
+let recommendationGeneration = 0;
+let recommendationSeedIndex = 0;
+let recommendationRetryTimer = 0;
+const requestedRecommendationSeeds = new Set<string>();
+
+function resetRecommendations() {
+  recommendationGeneration += 1;
+  recommendationPool = [];
+  recommendationBusy = false;
+  recommendationSeedIndex = 0;
+  requestedRecommendationSeeds.clear();
+  window.clearTimeout(recommendationRetryTimer);
+}
+
+function normalized(value?: string | null): string {
+  return (value ?? "").trim().toLocaleLowerCase("es");
+}
+
+function recommendationSeeds(anchor: Track): Track[] {
+  const seen = new Set<string>();
+  return [anchor, ...player.recentTracks, ...liked, ...recent, ...player.tracks]
+    .filter((track) => {
+      if (!track?.id || seen.has(track.id) || dislikedIds.has(track.id)) return false;
+      seen.add(track.id);
+      return true;
+    });
+}
+
+function rankRecommendations(anchor: Track, limit: number): Track[] {
+  const current = player.current ?? anchor;
+  const next = player.tracks[player.currentIndex + 1];
+  const currentArtist = normalized(current.artist);
+  const currentAlbum = normalized(current.album);
+  const nextArtist = normalized(next?.artist);
+  const nextAlbum = normalized(next?.album);
+  const tasteTracks = [...liked, ...recent, ...player.recentTracks];
+  const tasteArtists = new Set(tasteTracks.map((track) => normalized(track.artist)));
+  const tasteAlbums = new Set(tasteTracks.map((track) => normalized(track.album)));
+  const scored = recommendationPool
+    .filter((track) => !player.isSeen(track.id) && !dislikedIds.has(track.id))
+    .map((track, index) => {
+      const artist = normalized(track.artist);
+      const album = normalized(track.album);
+      const score =
+        (artist && artist === currentArtist ? 6 : 0) +
+        (album && album === currentAlbum ? 8 : 0) +
+        (artist && artist === nextArtist ? 3 : 0) +
+        (album && album === nextAlbum ? 4 : 0) +
+        (tasteArtists.has(artist) ? 2 : 0) +
+        (tasteAlbums.has(album) ? 2 : 0) -
+        index * 0.02;
+      return { track, artist, score };
+    })
+    .sort((a, b) => b.score - a.score);
+  const selected: Track[] = [];
+  const artistCounts = new Map<string, number>();
+  for (const pass of [true, false]) {
+    for (const item of scored) {
+      if (selected.length >= limit) break;
+      if (selected.some((track) => track.id === item.track.id)) continue;
+      const count = artistCounts.get(item.artist) ?? 0;
+      if (pass && count >= 2) continue;
+      selected.push(item.track);
+      artistCounts.set(item.artist, count + 1);
+    }
+    if (selected.length >= limit) break;
   }
+  return selected;
+}
+
+function appendRecommendations(anchor: Track): number {
+  const needed = Math.max(0, 20 - player.upcomingCount());
+  if (!needed || !recommendationPool.length) return 0;
+  const added = player.appendSuggestions(rankRecommendations(anchor, Math.min(15, needed)));
+  recommendationPool = recommendationPool.filter((track) => !player.isSeen(track.id)).slice(0, 150);
+  if (added) {
+    renderQueue();
+    player.prefetchNext();
+  }
+  return added;
+}
+
+async function ensureSuggestions(track: Track) {
+  if (recommendationBusy || !player.needsSuggestions()) return;
+  const generation = recommendationGeneration;
+  recommendationBusy = true;
+  debug("suggestions:start", { id: track.id, upcoming: player.upcomingCount() });
+  try {
+    appendRecommendations(track);
+    for (let attempt = 0; attempt < 3 && player.needsSuggestions(); attempt += 1) {
+      if (generation !== recommendationGeneration) return;
+      const seeds = recommendationSeeds(player.current ?? track);
+      if (!seeds.length) break;
+      let seed = seeds[recommendationSeedIndex % seeds.length];
+      let tries = 0;
+      while (requestedRecommendationSeeds.has(seed.id) && tries < seeds.length) {
+        recommendationSeedIndex += 1;
+        seed = seeds[recommendationSeedIndex % seeds.length];
+        tries += 1;
+      }
+      if (requestedRecommendationSeeds.has(seed.id)) break;
+      requestedRecommendationSeeds.add(seed.id);
+      recommendationSeedIndex += 1;
+      const tracks = await api.suggestions(seed.id);
+      if (generation !== recommendationGeneration) return;
+      const known = new Set(recommendationPool.map((item) => item.id));
+      for (const candidate of tracks) {
+        if (known.has(candidate.id) || player.isSeen(candidate.id) || dislikedIds.has(candidate.id)) continue;
+        recommendationPool.push(candidate);
+        known.add(candidate.id);
+      }
+      appendRecommendations(player.current ?? track);
+      debug("suggestions:ok", { id: seed.id, received: tracks.length, upcoming: player.upcomingCount() });
+    }
+  } catch (error) {
+    debug("suggestions:error", { id: track.id, error: String(error) });
+  } finally {
+    if (generation === recommendationGeneration) recommendationBusy = false;
+  }
+  if (generation === recommendationGeneration && player.needsSuggestions()) {
+    window.clearTimeout(recommendationRetryTimer);
+    recommendationRetryTimer = window.setTimeout(() => {
+      if (player.current) void ensureSuggestions(player.current);
+    }, 10_000);
+  }
+}
+
+function playIndependent(track?: Track) {
+  if (!track) return;
+  resetRecommendations();
+  debug("play:radio", { id: track.id, title: track.title });
+  void player.playRadio(track);
 }
 
 function applyHeroColor() {
@@ -1179,7 +1312,6 @@ function renderContent() {
     const hour = new Date().getHours();
     const greeting = hour < 12 ? "Buenos días" : hour < 20 ? "Buenas tardes" : "Buenas noches";
     const last = recent[0] ?? player.current ?? null;
-    const lastList = recent.length ? recent : player.current ? [player.current] : [];
     const hasProgress = Boolean(
       last &&
         player.current?.id === last.id &&
@@ -1233,7 +1365,7 @@ function renderContent() {
     const heroCover = content.querySelector<HTMLImageElement>("#home-hero-cover");
     heroCover?.addEventListener("load", applyHeroColor, { once: true });
     const heroPlay = content.querySelector<HTMLButtonElement>("#home-hero-play");
-    if (heroPlay) heroPlay.onclick = () => void player.playQueue(lastList, 0);
+    if (heroPlay) heroPlay.onclick = () => playIndependent(last);
     const heroLike = content.querySelector<HTMLButtonElement>("#home-hero-like");
     if (heroLike && last) heroLike.onclick = () => void rateCurrent(likedIds.has(last.id) ? "remove" : "like");
     content.querySelectorAll<HTMLButtonElement>("[data-jump]").forEach((button) => {
@@ -1281,10 +1413,11 @@ function renderContent() {
       let startX = 0;
       let startScroll = 0;
       let dragged = false;
+      let suppressClick = false;
 
       const playCard = (index: number) => {
         debug("play:carousel", { list: key, index, id: list[index]?.id ?? null });
-        void player.playQueue(list, index);
+        playIndependent(list[index]);
       };
       const endDrag = () => {
         if (!dragging) return;
@@ -1310,6 +1443,9 @@ function renderContent() {
         vp.scrollLeft = startScroll - delta;
       });
       vp.addEventListener("pointerup", (event) => {
+        if (event.button !== 0) return;
+        suppressClick = true;
+        window.setTimeout(() => { suppressClick = false; }, 0);
         if (!dragged) {
           const card = document
             .elementFromPoint(event.clientX, event.clientY)
@@ -1324,7 +1460,9 @@ function renderContent() {
       });
 
       carousel.querySelectorAll<HTMLButtonElement>("[data-track]").forEach((card) => {
-        card.onclick = () => playCard(Number(card.dataset.track?.split(":")[1]));
+        card.onclick = (event) => {
+          if (event.button === 0 && !suppressClick) playCard(Number(card.dataset.track?.split(":")[1]));
+        };
       });
       carousel.querySelectorAll<HTMLButtonElement>("[data-scroll]").forEach((arrow) => {
         arrow.onclick = () => {
@@ -1617,6 +1755,7 @@ let lastPlaying = false;
 let lastShuffle = false;
 let lastRepeat = "";
 let lastMix = -1;
+let lastMixSetting: "auto" | number | null = null;
 let pinned = false;
 let lastLyricIndex = -1;
 let seeking = false;
@@ -1681,13 +1820,17 @@ function renderTransport() {
     npShuffle?.classList.toggle("active", lastShuffle);
   }
   const mix = player.crossfade;
-  if (mix !== lastMix) {
+  const mixSetting = player.crossfadeSetting;
+  if (mix !== lastMix || mixSetting !== lastMixSetting) {
     lastMix = mix;
+    lastMixSetting = mixSetting;
     const mixBtn = $<HTMLButtonElement>("#btn-mix");
-    mixBtn.title = mix === 0 ? "Mezcla: desactivada" : `Mezcla: ${mix / 1000} s`;
+    mixBtn.title = mixSetting === "auto"
+      ? `Mezcla automática: ${mix / 1000} s`
+      : mix === 0 ? "Mezcla: desactivada" : `Mezcla: ${mix / 1000} s`;
     mixBtn.classList.toggle("active", mix > 0);
     mixBtn.setAttribute("aria-pressed", String(mix > 0));
-    if (mix > 0) mixBtn.dataset.badge = String(mix / 1000);
+    if (mix > 0) mixBtn.dataset.badge = mixSetting === "auto" ? "A" : String(mix / 1000);
     else delete mixBtn.dataset.badge;
   }
   if (player.repeatMode !== lastRepeat) {
@@ -1780,6 +1923,7 @@ function renderPlayer() {
   lastRenderedTrack = trackId;
   renderTrackInfo(changed);
   renderTransport();
+  if (!$("#dj-modal").classList.contains("hidden")) renderDj();
   renderProgress();
   updateLyricsHighlight();
   refreshLikeBadges();
@@ -2408,6 +2552,7 @@ async function importCookies() {
 
 function openContextMenu(event: MouseEvent) {
   event.preventDefault();
+  event.stopPropagation();
   const menu = $<HTMLElement>("#context-menu");
   const target = event.target as HTMLElement;
   const card = target.closest<HTMLElement>("[data-track]");
@@ -2444,7 +2589,10 @@ function openContextMenu(event: MouseEvent) {
   const items: { label: string; action: () => void }[] = [];
   if (track) {
     const current = track;
-    items.push({ label: "Reproducir", action: () => void player.playQueue(list, index) });
+    items.push({ label: "Reproducir", action: () => {
+      if (queueRow || inPlayer) void player.playAt(index);
+      else playIndependent(current);
+    } });
     items.push({ label: "Añadir a la cola", action: () => { player.addToQueue(current); renderQueue(); } });
     items.push({ label: "Reproducir a continuación", action: () => { player.playNext(current); renderQueue(); } });
     if (current.artistId) {
@@ -2514,7 +2662,7 @@ function bindEvents() {
     }
   });
   document.querySelector<HTMLElement>(".now-playing")?.addEventListener("click", (event) => {
-    if ((event.target as HTMLElement).closest("button")) return;
+    if (event.button !== 0 || (event.target as HTMLElement).closest("button")) return;
     openNowPlaying(event.currentTarget as HTMLElement);
   });
   $<HTMLButtonElement>("#np-back").onclick = closeNowPlaying;
@@ -2664,16 +2812,16 @@ function bindEvents() {
     const button = target.closest<HTMLButtonElement>("[data-play]");
     if (!button) return;
     const index = Number(button.dataset.play);
-    debug("play:queue", { list: "results", index, id: results[index]?.id ?? null });
-    void player.playQueue(results, index);
+    debug("play:radio", { list: "results", index, id: results[index]?.id ?? null });
+    playIndependent(results[index]);
   });
 
   content.addEventListener("dblclick", (event) => {
     const target = event.target as HTMLElement;
     if (target.closest("[data-list]")) return;
     const row = target.closest<HTMLElement>(".track-row");
-    if (row && !(target as HTMLElement).closest("button")) {
-      void player.playQueue(results, Number(row.dataset.index));
+    if (event.button === 0 && row && !(target as HTMLElement).closest("button")) {
+      playIndependent(results[Number(row.dataset.index)]);
     }
   });
 
@@ -2960,7 +3108,9 @@ async function start() {
     renderDj();
   };
   $<HTMLSelectElement>("#dj-crossfade").onchange = (event) => {
-    player.setCrossfade(Number((event.target as HTMLSelectElement).value));
+    const value = (event.target as HTMLSelectElement).value;
+    if (value === "auto") player.setAutoCrossfade();
+    else player.setCrossfade(Number(value));
     renderDj();
   };
   $<HTMLButtonElement>("#btn-stats").onclick = () => {
@@ -2995,7 +3145,7 @@ async function start() {
     debug("window:unhandledrejection", { reason: String(event.reason) }),
   );
   bindEvents();
-  document.addEventListener("contextmenu", openContextMenu);
+  document.addEventListener("contextmenu", openContextMenu, true);
   document.addEventListener("pointerdown", (event) => {
     const menu = $<HTMLElement>("#context-menu");
     if (!menu.hidden && !menu.contains(event.target as Node)) menu.hidden = true;
