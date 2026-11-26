@@ -33,7 +33,9 @@ class AlternativeTests(unittest.TestCase):
             "Canción N'Slow", filter="songs", limit=20
         )
         stream_once.assert_called_once_with("ALT", "cookies.txt")
-        self.assertEqual(result, [{"track": _track(item), "url": url}])
+        expected_track = _track(item)
+        expected_track["thumbnail"] = "https://i.ytimg.com/vi/ALT/hqdefault.jpg"
+        self.assertEqual(result, [{"track": expected_track, "url": url}])
 
     @patch("ytm_bridge._stream_once")
     @patch("ytm_bridge._client")

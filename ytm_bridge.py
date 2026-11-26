@@ -392,6 +392,7 @@ def find_alternatives(video_id, title, artist, duration, album, cookies):
             continue
         track = _track(item)
         if track:
+            track["thumbnail"] = f"https://i.ytimg.com/vi/{track['id']}/hqdefault.jpg"
             alternatives.append({"track": track, "url": url})
     return alternatives
 

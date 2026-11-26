@@ -44,13 +44,23 @@ function loadImage(url: string): Promise<HTMLImageElement | null> {
   if (cached?.complete && cached.naturalWidth > 0) return Promise.resolve(cached);
   return new Promise((resolve) => {
     const image = new Image();
+    let settled = false;
+    const finish = (result: HTMLImageElement | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      image.onload = null;
+      image.onerror = null;
+      resolve(result);
+    };
+    const timer = window.setTimeout(() => finish(null), 6000);
     image.crossOrigin = "anonymous";
     image.referrerPolicy = "no-referrer";
     image.onload = () => {
       imageCache.set(url, image);
-      resolve(image);
+      finish(image);
     };
-    image.onerror = () => resolve(null);
+    image.onerror = () => finish(null);
     image.src = url;
   });
 }

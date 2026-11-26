@@ -19,7 +19,15 @@ function loadTrackAliases(): Map<string, Track> {
   try {
     const raw: unknown = JSON.parse(localStorage.getItem(ALIAS_STORAGE_KEY) ?? "{}");
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return new Map();
-    return new Map(Object.entries(raw).filter((entry): entry is [string, Track] => isTrack(entry[1])));
+    const aliases = new Map<string, Track>();
+    for (const [originalId, value] of Object.entries(raw)) {
+      if (!isTrack(value)) continue;
+      const thumbnail = value.thumbnail.includes("googleusercontent.com") || value.thumbnail.includes("ggpht.com")
+        ? `https://i.ytimg.com/vi/${value.id}/hqdefault.jpg`
+        : value.thumbnail;
+      aliases.set(originalId, { ...value, thumbnail });
+    }
+    return aliases;
   } catch {
     return new Map();
   }
@@ -116,8 +124,15 @@ export class Player {
 
   async init() {
     const state: PersistedState = await api.getState();
-    this.queue = (state.queue ?? []).map((track) => this.aliases.get(track.id) ?? track);
-    this.recent = (state.recent ?? []).map((track) => this.aliases.get(track.id) ?? track);
+    const replacementIds = new Set([...this.aliases.values()].map((track) => track.id));
+    const normalizeTrack = (track: Track): Track => {
+      const resolved = this.aliases.get(track.id) ?? track;
+      const useYouTubeCover = replacementIds.has(resolved.id) &&
+        (resolved.thumbnail.includes("googleusercontent.com") || resolved.thumbnail.includes("ggpht.com"));
+      return useYouTubeCover ? { ...resolved, thumbnail: `https://i.ytimg.com/vi/${resolved.id}/hqdefault.jpg` } : resolved;
+    };
+    this.queue = (state.queue ?? []).map(normalizeTrack);
+    this.recent = (state.recent ?? []).map(normalizeTrack);
     this.index = state.currentIndex ?? -1;
     this.seen = new Set(this.queue.map((track) => track.id));
     const crossfadeMode = state.crossfadeMode ?? "auto";
