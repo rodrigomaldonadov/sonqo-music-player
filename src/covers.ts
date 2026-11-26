@@ -151,7 +151,7 @@ export function getPalette(url: string): Promise<CoverPalette> {
         c3: oklch(t.l, t.c, hue3),
         accent: oklch(p.l, p.c, p.h),
         bright: oklch(Math.min(0.86, p.l + 0.16), Math.max(0.08, p.c * 0.6), p.h),
-        text: primary.contrast.white >= 4.5 ? "#ffffff" : "#000000",
+        text: Math.min(0.68, Math.max(0.5, p.l)) >= 0.59 ? "#08080c" : "#ffffff",
         mono,
       };
       paletteCache.set(url, palette);

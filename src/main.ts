@@ -32,7 +32,8 @@ import {
   Volume2,
   X,
 } from "lucide";
-import { getCurrentWindow, PhysicalSize } from "@tauri-apps/api/window";
+import { getCurrentWindow, LogicalSize, PhysicalSize } from "@tauri-apps/api/window";
+import { appDataDir } from "@tauri-apps/api/path";
 import { HSStaticMethods } from "preline";
 import { emit, listen } from "@tauri-apps/api/event";
 import { api } from "./api";
@@ -100,6 +101,7 @@ let manualTimer = 0;
 const lyricsCache = new Map<string, { lines: typeof lyricLines; synced: boolean }>();
 let lyricsOpen = false;
 let lastLyricId = "";
+let lastRenderedLyricTrack = "";
 let loginBusy = false;
 let likedIds = new Set<string>();
 let dislikedIds = new Set<string>();
@@ -111,6 +113,33 @@ let favoritesOnly = false;
 let searchGroups: Array<[string, Track[]]> = [];
 let searchPlaylists: Playlist[] = [];
 let suggestTimer = 0;
+let suggestIndex = -1;
+const RECENT_QUERIES_KEY = "ytm.recentQueries";
+
+function recentQueries(): string[] {
+  try {
+    const value = JSON.parse(localStorage.getItem(RECENT_QUERIES_KEY) ?? "[]") as string[];
+    return Array.isArray(value) ? value.filter((item) => typeof item === "string").slice(0, 5) : [];
+  } catch {
+    return [];
+  }
+}
+
+function rememberQuery(query: string) {
+  const clean = query.trim();
+  if (!clean) return;
+  const next = [clean, ...recentQueries().filter((item) => item.toLowerCase() !== clean.toLowerCase())].slice(0, 5);
+  localStorage.setItem(RECENT_QUERIES_KEY, JSON.stringify(next));
+}
+
+function hideSuggestions() {
+  const box = document.querySelector<HTMLElement>("#search-suggestions");
+  if (box) {
+    box.hidden = true;
+    box.innerHTML = "";
+  }
+  suggestIndex = -1;
+}
 let npViewOpen = false;
 let npTabbed = false;
 let npOpener: HTMLElement | null = null;
@@ -139,6 +168,18 @@ const escapeHtml = (value: string) =>
   value.replace(/[&<>"']/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;" })[c]!,
   );
+
+function setText(element: Element, value: string) {
+  if (element.textContent !== value) element.textContent = value;
+}
+
+function setAttr(element: Element, name: string, value: string) {
+  if (element.getAttribute(name) !== value) element.setAttribute(name, value);
+}
+
+function setVar(element: HTMLElement, name: string, value: string) {
+  if (element.style.getPropertyValue(name) !== value) element.style.setProperty(name, value);
+}
 
 const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
@@ -194,7 +235,7 @@ app.innerHTML = `
           <span>Atajos de teclado</span>
         </button>
         <div class="sidebar__hint">
-          Pulsa <kbd>Espacio</kbd> para play/pause. Las teclas multimedia también funcionan.
+          Pulsa <kbd>Espacio</kbd> para reproducir o pausar. Las teclas multimedia también funcionan.
         </div>
       </aside>
 
@@ -203,7 +244,10 @@ app.innerHTML = `
       <aside class="queue-panel hidden" id="queue-panel">
         <div class="queue-panel__head">
           <strong>Cola de reproducción</strong>
-          <button class="icon-btn" id="queue-close">${icon("X", 15)}</button>
+          <div class="queue-panel__tools">
+            <button class="btn-ghost" id="queue-clear" title="Quitar las canciones pendientes">Limpiar</button>
+            <button class="icon-btn" id="queue-close">${icon("X", 15)}</button>
+          </div>
         </div>
         <div class="queue-panel__list" id="queue-list"></div>
       </aside>
@@ -288,7 +332,7 @@ app.innerHTML = `
         <div class="np-view__meta">
           <span class="np-view__greeting">Reproduciendo ahora</span>
           <h1 class="np-view__title" id="np-view-title"></h1>
-          <p class="np-view__artist" id="np-view-artist"></p>
+          <button class="np-view__artist" id="np-view-artist" type="button" aria-label="Ir al artista"></button>
         </div>
         <div class="np-view__wave-wrap">
           <div class="wave-strip np-view__wave" id="np-wave" aria-hidden="true">
@@ -318,14 +362,15 @@ app.innerHTML = `
   <div class="modal hidden" id="shortcuts-modal" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title">
     <div class="modal__box">
       <div class="modal__head">
-        <strong id="shortcuts-title">Atajos de teclado</strong>
+        <h2 id="shortcuts-title">Atajos de teclado</h2>
         <button class="icon-btn" id="shortcuts-close">${icon("X", 15)}</button>
       </div>
       <div class="shortcuts-grid">
         <span>Espacio</span><span>Reproducir / pausar</span>
         <span>Flecha izquierda</span><span>Retroceder 5 s</span>
         <span>Flecha derecha</span><span>Avanzar 5 s</span>
-        <span>Teclas multimedia</span><span>Play/pause, anterior y siguiente</span>
+        <span>Teclas multimedia</span><span>Reproducir/pausar, anterior y siguiente</span>
+        <span>Ctrl + K</span><span>Ir a la búsqueda</span>
         <span>Esc</span><span>Cerrar ventanas emergentes</span>
       </div>
       <label class="progress-style" for="playback-rate">Velocidad de reproducción</label>
@@ -338,7 +383,7 @@ app.innerHTML = `
         <option value="2">2x</option>
       </select>
       <label class="progress-style" for="backup-path">Respaldo (archivo .json)</label>
-      <input id="backup-path" class="progress-style" type="text" placeholder="C:\Users\tu-usuario\yt-music-backup.json" />
+      <input id="backup-path" class="progress-style" type="text" placeholder="C:\\Users\\tu-usuario\\yt-music-backup.json" />
       <div class="modal__actions">
         <button class="btn-secondary" id="btn-stats">Resumen de escucha</button>
         <button class="btn-secondary" id="btn-export">Exportar datos</button>
@@ -350,7 +395,7 @@ app.innerHTML = `
   <div class="modal hidden" id="stats-modal" role="dialog" aria-modal="true" aria-labelledby="stats-title">
     <div class="modal__box">
       <div class="modal__head">
-        <strong id="stats-title">Resumen de escucha</strong>
+        <h2 id="stats-title">Resumen de escucha</h2>
         <button class="icon-btn" id="stats-close">${icon("X", 15)}</button>
       </div>
       <div id="stats-body"></div>
@@ -360,7 +405,7 @@ app.innerHTML = `
   <div class="modal hidden" id="cookies-modal" role="dialog" aria-modal="true" aria-labelledby="cookies-title">
     <div class="modal__box">
       <div class="modal__head">
-        <strong id="cookies-title">Iniciar sesión</strong>
+        <h2 id="cookies-title">Iniciar sesión</h2>
         <button class="icon-btn" id="cookies-close">${icon("X", 15)}</button>
       </div>
       <p class="modal__text">
@@ -483,19 +528,26 @@ function mosaicCard(title: string, tracks: Track[], key: string, iconName: strin
     </button>`;
 }
 
+function detailTracks(): Track[] {
+  if (!detailPage) return [];
+  return detailPage.kind === "artist" ? detailPage.popular : detailPage.tracks;
+}
+
+function listFromKey(key?: string): Track[] {
+  if (key === "liked") return liked;
+  if (key === "recent") return recent;
+  if (key === "detail") return detailTracks();
+  return results;
+}
+
 function bindTrackRows(root: ParentNode) {
   const sections = root.querySelectorAll<HTMLElement>("[data-list]");
   const targets: { root: ParentNode; list: Track[] }[] = sections.length
     ? Array.from(sections).map((section) => ({
         root: section,
-        list:
-          section.dataset.list === "liked"
-            ? liked
-            : section.dataset.list === "recent"
-              ? recent
-              : results,
+        list: listFromKey(section.dataset.list),
       }))
-    : [{ root, list: results }];
+    : [{ root, list: listFromKey((root as HTMLElement).dataset?.list) }];
 
   for (const { root: scope, list } of targets) {
     scope.querySelectorAll<HTMLElement>(".track-row").forEach((row) => {
@@ -507,6 +559,12 @@ function bindTrackRows(root: ParentNode) {
       };
       row.ondblclick = (event) => {
         if (!(event.target as HTMLElement).closest("button")) void player.playQueue(list, index);
+      };
+      const artistLink = row.querySelector<HTMLButtonElement>("[data-artist-link]");
+      if (artistLink) artistLink.onclick = (event) => {
+        event.stopPropagation();
+        const id = list[index]?.artistId;
+        if (id) void openArtist(id);
       };
     });
     const playAll = scope.querySelector<HTMLButtonElement>("[data-playall]");
@@ -520,10 +578,11 @@ function bindAddButtons() {
       event.stopPropagation();
       const [key, indexText] = (button.dataset.add ?? "").split(":");
       const index = Number(indexText);
-      const list = key === "liked" ? liked : key === "recent" ? recent : results;
+      const list = listFromKey(key);
       const track = list[index];
       if (!track) return;
       player.addToQueue(track);
+      renderQueue();
       showToast("Añadido a la cola", "success");
     };
   });
@@ -665,25 +724,41 @@ function localSuggestions(query: string): Track[] {
 function renderSuggestions() {
   const box = $<HTMLElement>("#search-suggestions");
   const query = searchInput.value.trim();
-  const items = localSuggestions(query);
-  if (!items.length || view === "search") {
-    box.hidden = true;
-    box.innerHTML = "";
+  suggestIndex = -1;
+  if (view === "search") {
+    hideSuggestions();
     return;
   }
-  box.innerHTML = items
-    .map(
-      (track, index) => `<button class="search-suggestion" data-suggest="${index}">
-        <span>${escapeHtml(track.title)}</span><small>${escapeHtml(track.artist)}</small>
-      </button>`,
-    )
-    .join("");
+  const queries = query ? [] : recentQueries();
+  const items = query ? localSuggestions(query) : [];
+  if (!queries.length && !items.length) {
+    hideSuggestions();
+    return;
+  }
+  box.innerHTML = queries.length
+    ? queries
+        .map((text, index) => `<button class="search-suggestion" data-recent="${index}"><span>${escapeHtml(text)}</span><small>Búsqueda reciente</small></button>`)
+        .join("")
+    : items
+        .map(
+          (track, index) => `<button class="search-suggestion" data-suggest="${index}">
+            <span>${escapeHtml(track.title)}</span><small>${escapeHtml(track.artist)}</small>
+          </button>`,
+        )
+        .join("");
   box.hidden = false;
+  box.querySelectorAll<HTMLButtonElement>("[data-recent]").forEach((button) => {
+    button.onclick = () => {
+      searchInput.value = queries[Number(button.dataset.recent)];
+      hideSuggestions();
+      void doSearch();
+    };
+  });
   box.querySelectorAll<HTMLButtonElement>("[data-suggest]").forEach((button) => {
     button.onclick = () => {
       const track = items[Number(button.dataset.suggest)];
       searchInput.value = track.title;
-      box.hidden = true;
+      hideSuggestions();
       void doSearch();
     };
   });
@@ -760,6 +835,7 @@ function searchToolbarHtml(): string {
 }
 
 function renderContent() {
+  hideSuggestions();
   content.classList.toggle("home-view", view === "home");
   if (view === "home") {
     const hour = new Date().getHours();
@@ -947,23 +1023,27 @@ function renderContent() {
           <span class="detail-header__kind">${page.kind === "artist" ? "Artista" : "Álbum"}</span>
           <h1>${escapeHtml(page.name)}</h1>
           <p>${escapeHtml(page.kind === "artist" ? page.subscribers ?? "" : `${page.artist}${page.year ? " · " + page.year : ""}`)}</p>
+          <div class="home-hero-actions">
+            <button class="home-hero-play" id="detail-play">${icon("Play", 15)} Reproducir</button>
+            <button class="icon-btn" id="detail-shuffle" title="Reproducir en aleatorio" aria-label="Reproducir en aleatorio">${icon("Shuffle", 16)}</button>
+          </div>
         </div>
       </div>
-      <div class="section-head"><h1>${page.kind === "artist" ? "Populares" : "Canciones"}</h1><span>${tracks.length}</span></div>
-      <div class="track-list">
+      <div class="section-head"><h2>${page.kind === "artist" ? "Populares" : "Canciones"}</h2><span>${tracks.length}</span></div>
+      <div class="track-list" data-list="detail">
         ${tracks.map((track, index) => `
           <div class="track-row" data-index="${index}">
-            <div class="track-row__art"><img ${coverAttrs(track, 52)} alt="" loading="lazy" />${likeBadge(track.id)}</div>
+            <div class="track-row__art"><img ${coverAttrs(track, 52)} alt="" loading="lazy" />${likeBadge(track.id)}${addBadge("detail", index)}</div>
             <div class="track-row__main">
               <div class="track-row__title">${escapeHtml(track.title)}</div>
-              <div class="track-row__sub">${escapeHtml(track.artist)}${track.album ? " · " + escapeHtml(track.album) : ""}</div>
+              <div class="track-row__sub"><button class="artist-link" data-artist-link="${index}">${escapeHtml(track.artist)}</button>${track.album ? " · " + escapeHtml(track.album) : ""}</div>
             </div>
             <div class="track-row__duration">${escapeHtml(track.duration)}</div>
             <button class="track-row__play" data-play="${index}" title="Reproducir">${icon("Play", 13)}</button>
           </div>`).join("")}
       </div>
       ${page.kind === "artist" && page.albums.length ? `
-        <div class="section-head"><h1>Discografía</h1><span>${page.albums.length}</span></div>
+        <div class="section-head"><h2>Discografía</h2><span>${page.albums.length}</span></div>
         <div class="playlist-grid">${page.albums.map((album, index) => `
           <button class="playlist-card" data-detail-album="${index}">
             <img class="playlist-card__cover" src="${escapeHtml(album.thumbnail)}" alt="" loading="lazy" />
@@ -976,6 +1056,11 @@ function renderContent() {
       view = detailFrom;
       updateNav();
       renderContent();
+    };
+    $<HTMLButtonElement>("#detail-play").onclick = () => void player.playQueue(tracks, 0);
+    $<HTMLButtonElement>("#detail-shuffle").onclick = () => {
+      if (!player.isShuffled) player.toggleShuffle();
+      void player.playQueue(tracks, 0);
     };
     content.querySelectorAll<HTMLButtonElement>("[data-detail-album]").forEach((button) => {
       button.onclick = () => {
@@ -1000,14 +1085,15 @@ function renderContent() {
                 <div class="track-row__art"><img ${coverAttrs(track, 52)} alt="" loading="lazy" />${likeBadge(track.id)}${addBadge("results", index)}</div>
                 <div class="track-row__main">
                   <div class="track-row__title">${escapeHtml(track.title)}</div>
-                  <div class="track-row__sub">${escapeHtml(track.artist)}${track.album ? " · " + escapeHtml(track.album) : ""}</div>
+                  <div class="track-row__sub"><button class="artist-link" data-artist-link="${index}">${escapeHtml(track.artist)}</button>${track.album ? " · " + escapeHtml(track.album) : ""}</div>
                 </div>
                 <div class="track-row__duration">${escapeHtml(track.duration)}</div>
                 <button class="track-row__play" data-play="${index}" title="Reproducir">${icon("Play", 13)}</button>
               </div>`).join("")}</div>`
           : `<div class="empty"><h1>Sin resultados</h1><p>Prueba con otro texto o desactiva «Solo favoritas».</p></div>`;
       } else if (searchFilter === "albums" || searchFilter === "artists") {
-        const groups = searchFilter === "albums" ? groupTracks(results, "album") : groupTracks(results, "artist");
+        searchGroups = searchFilter === "albums" ? groupTracks(results, "album") : groupTracks(results, "artist");
+        const groups = searchGroups;
         body = groups.length
           ? `<div class="section-head"><h1>${searchFilter === "albums" ? "Álbumes" : "Artistas"}</h1><span>${groups.length}</span></div>
             <div class="home-artists__grid">${groups.map(([name, tracks], index) => `
@@ -1048,7 +1134,7 @@ function renderContent() {
       button.onclick = () => {
         const group = searchGroups[Number(button.dataset.group)];
         if (!group) return;
-        const browseId = group[1][0]?.artistId ?? group[1][0]?.albumId;
+        const browseId = searchFilter === "artists" ? group[1][0]?.artistId : group[1][0]?.albumId;
         if (browseId) {
           if (searchFilter === "artists") void openArtist(browseId);
           else void openAlbum(browseId);
@@ -1126,8 +1212,12 @@ function renderContent() {
 }
 
 function updateNav() {
+  const current = view === "detail" ? detailFrom : view;
   document.querySelectorAll<HTMLButtonElement>(".nav__item").forEach((button) => {
-    button.classList.toggle("active", button.dataset.view === view);
+    const active = button.dataset.view === current;
+    button.classList.toggle("active", active);
+    if (active) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
   });
 }
 
@@ -1191,17 +1281,15 @@ function renderTrackInfo(rebuildQueue: boolean) {
   const cover = $<HTMLImageElement>("#np-cover");
   const wanted = track ? getCoverUrl(track, 56) : "";
   if (cover.getAttribute("src") !== wanted) cover.src = wanted;
-  cover.dataset.coverId = track?.id ?? "";
+  setAttr(cover, "data-cover-id", track?.id ?? "");
   cover.classList.toggle("cover--letterbox", Boolean(track && isCoverLetterboxed(wanted)));
   const likedBadge = $<HTMLElement>("#np-liked");
-  likedBadge.dataset.likeId = track?.id ?? "";
+  setAttr(likedBadge, "data-like-id", track?.id ?? "");
   likedBadge.classList.toggle("cover-like--on", Boolean(track && likedIds.has(track.id)));
-  $<HTMLElement>("#np-title").textContent = track?.title ?? "Nada en reproducción";
-  $<HTMLElement>("#np-artist").textContent = track?.artist ?? "\u00a0";
-  (document.querySelector(".app") as HTMLElement)?.style.setProperty(
-    "--now-cover",
-    track ? `url("${track.thumbnail.replace(/"/g, "%22")}")` : "none",
-  );
+  setText($<HTMLElement>("#np-title"), track?.title ?? "Nada en reproducción");
+  setText($<HTMLElement>("#np-artist"), track?.artist ?? "\u00a0");
+  const app = document.querySelector<HTMLElement>(".app");
+  if (app) setVar(app, "--now-cover", track ? `url("${track.thumbnail.replace(/"/g, "%22")}")` : "none");
   if (rebuildQueue) {
     renderRating();
     renderQueue();
@@ -1222,7 +1310,7 @@ function renderTransport() {
       : lastPlaying
         ? icon("Pause", 16)
         : icon("Play", 16);
-    playBtn.setAttribute("aria-label", lastLoading ? "Cargando audio" : lastPlaying ? "Pausar" : "Reproducir");
+    setAttr(playBtn, "aria-label", lastLoading ? "Cargando audio" : lastPlaying ? "Pausar" : "Reproducir");
     const npPlay = document.querySelector<HTMLButtonElement>("#np-view [data-np-action='play']");
     if (npPlay) {
       npPlay.disabled = lastLoading;
@@ -1231,7 +1319,7 @@ function renderTransport() {
         : lastPlaying
           ? icon("Pause", 20)
           : icon("Play", 20);
-      npPlay.setAttribute("aria-label", lastLoading ? "Cargando audio" : lastPlaying ? "Pausar" : "Reproducir");
+      setAttr(npPlay, "aria-label", lastLoading ? "Cargando audio" : lastPlaying ? "Pausar" : "Reproducir");
     }
     (document.querySelector(".app") as HTMLElement)?.classList.toggle("playing", lastPlaying && !lastLoading);
   }
@@ -1260,7 +1348,7 @@ function renderTransport() {
     const repeatBtn = $<HTMLButtonElement>("#btn-repeat");
     repeatBtn.classList.toggle("active", lastRepeat !== "off");
     repeatBtn.setAttribute("aria-pressed", String(lastRepeat !== "off"));
-    repeatBtn.title = `Repetir: ${lastRepeat}`;
+    repeatBtn.title = lastRepeat === "one" ? "Repetir: una canción" : lastRepeat === "all" ? "Repetir: toda la cola" : "Repetir: desactivado";
     if (lastRepeat === "one") repeatBtn.dataset.badge = "1";
     else if (lastRepeat === "all") repeatBtn.dataset.badge = "∞";
     else delete repeatBtn.dataset.badge;
@@ -1274,10 +1362,10 @@ function renderToggleStates() {
   const set = (selector: string, active: boolean, title: string, badge = "") => {
     const button = $<HTMLButtonElement>(selector);
     button.classList.toggle("active", active);
-    button.setAttribute("aria-pressed", String(active));
-    button.title = title;
-    if (badge) button.dataset.badge = badge;
-    else delete button.dataset.badge;
+    setAttr(button, "aria-pressed", String(active));
+    setAttr(button, "title", title);
+    if (badge) setAttr(button, "data-badge", badge);
+    else if (button.hasAttribute("data-badge")) button.removeAttribute("data-badge");
   };
   set("#btn-lyrics", lyricsOpen, "Letra");
   set("#btn-queue", !queuePanel.classList.contains("hidden"), "Cola de reproducción");
@@ -1297,26 +1385,32 @@ function renderProgress() {
     : 0;
   const percent = `${Math.min(100, Math.max(0, ratio * 100))}%`;
   const seek = $<HTMLInputElement>("#seek");
-  if (!seeking) seek.value = String(ratio * 1000);
-  seek.style.setProperty("--fill", percent);
+  if (!seeking) {
+    const value = String(ratio * 1000);
+    if (seek.value !== value) seek.value = value;
+  }
+  setVar(seek, "--fill", percent);
   const progress = String(Math.min(1, Math.max(0, ratio)));
-  $<HTMLElement>("#player-line").style.setProperty("--p", progress);
+  setVar($<HTMLElement>("#player-line"), "--p", progress);
   if (npViewOpen) {
-    $<HTMLElement>("#np-wave").style.setProperty("--p", progress);
-    $<HTMLElement>("#np-time-current").textContent = formatTime(player.audio.currentTime);
-    $<HTMLElement>("#np-time-total").textContent = formatTime(player.audio.duration);
+    setVar($<HTMLElement>("#np-wave"), "--p", progress);
+    setText($<HTMLElement>("#np-time-current"), formatTime(player.audio.currentTime));
+    setText($<HTMLElement>("#np-time-total"), formatTime(player.audio.duration));
     const npSeek = $<HTMLInputElement>("#np-seek");
-    if (!npDragging) npSeek.value = String(Math.round(ratio * 1000));
-    npSeek.setAttribute("aria-valuetext", `${formatTime(player.audio.currentTime)} de ${formatTime(player.audio.duration)}`);
+    if (!npDragging) {
+      const value = String(Math.round(ratio * 1000));
+      if (npSeek.value !== value) npSeek.value = value;
+    }
+    setAttr(npSeek, "aria-valuetext", `${formatTime(player.audio.currentTime)} de ${formatTime(player.audio.duration)}`);
   }
   const volume = $<HTMLInputElement>("#volume");
-  volume.style.setProperty("--fill", `${Math.round(player.vol * 100)}%`);
-  $<HTMLElement>("#time-current").textContent = formatTime(player.audio.currentTime);
-  $<HTMLElement>("#time-total").textContent = formatTime(player.audio.duration);
-  $<HTMLElement>("#player-error").textContent = player.lastError ?? "";
+  setVar(volume, "--fill", `${Math.round(player.vol * 100)}%`);
+  setText($<HTMLElement>("#time-current"), formatTime(player.audio.currentTime));
+  setText($<HTMLElement>("#time-total"), formatTime(player.audio.duration));
+  setText($<HTMLElement>("#player-error"), player.lastError ?? "");
   const remaining = player.sleepRemaining;
   const label = $<HTMLElement>("#sleep-label");
-  label.textContent = remaining ? `${Math.ceil(remaining / 60_000)} min` : "";
+  setText(label, remaining ? `${Math.ceil(remaining / 60_000)} min` : "");
   label.classList.toggle("visible", remaining > 0);
   $<HTMLButtonElement>("#btn-sleep").classList.toggle("active", remaining > 0);
   const now = player.audio.currentTime;
@@ -1355,6 +1449,7 @@ function showToast(message: string, kind: "info" | "error" | "success" = "info")
 async function doSearch() {
   const query = searchInput.value.trim();
   if (!query) return;
+  rememberQuery(query);
   debug("search:start", { query });
   showToast(`Buscando «${query}»...`);
   showSkeleton("rows", 6);
@@ -1432,11 +1527,11 @@ function renderStats() {
   const year = String(new Date().getFullYear());
   $<HTMLElement>("#stats-body").innerHTML = `
     <p class="modal__text">Tiempo total: <strong>${formatListening(total)}</strong> · Este año: <strong>${formatListening(stats.years[year] ?? 0)}</strong></p>
-    <div class="section-head"><h1>Tus canciones</h1><span>${songs.length}</span></div>
+    <div class="section-head"><h2>Tus canciones</h2><span>${songs.length}</span></div>
     <div class="stats-list">${songs.map((song, i) => `<div class="stats-row"><span>${i + 1}</span><span>${escapeHtml(song.title)}</span><small>${escapeHtml(song.artist)} · ${song.plays} veces · ${formatListening(song.seconds)}</small></div>`).join("") || "<p class='lyrics-empty'>Aún no hay datos.</p>"}</div>
-    <div class="section-head"><h1>Tus artistas</h1><span>${topArtists.length}</span></div>
+    <div class="section-head"><h2>Tus artistas</h2><span>${topArtists.length}</span></div>
     <div class="stats-list">${topArtists.map(([artist, seconds], i) => `<div class="stats-row"><span>${i + 1}</span><span>${escapeHtml(artist)}</span><small>${formatListening(seconds)}</small></div>`).join("") || "<p class='lyrics-empty'>Aún no hay datos.</p>"}</div>
-    <div class="section-head"><h1>Por semana</h1><span>últimas 8</span></div>
+    <div class="section-head"><h2>Por semana</h2><span>últimas 8</span></div>
     <div class="stats-weeks">${weeks.map(([week, seconds]) => `<div class="stats-week"><span>${week}</span><i style="width:${Math.round((seconds / maxWeek) * 100)}%"></i><small>${formatListening(seconds)}</small></div>`).join("") || "<p class='lyrics-empty'>Aún no hay datos.</p>"}</div>`;
 }
 
@@ -1457,7 +1552,7 @@ async function exportBackup() {
     };
     await api.backupExport(path, JSON.stringify(payload, null, 2));
     debug("backup:export", { path, liked: favorites.length, recent: state.recent?.length ?? 0, playlists: playlists.length });
-    showToast("Respaldo exportado", "success");
+    showToast(`Respaldo exportado en ${path}`, "success");
   } catch (err) {
     debug("backup:export-error", { error: String(err) });
     showToast(`No se pudo exportar: ${String(err)}`, "error");
@@ -1524,8 +1619,8 @@ function renderRating() {
   const dislikeBtn = $<HTMLButtonElement>("#btn-dislike");
   likeBtn.classList.toggle("active", likedIds.has(id));
   dislikeBtn.classList.toggle("active", dislikedIds.has(id));
-  likeBtn.setAttribute("aria-pressed", String(likedIds.has(id)));
-  dislikeBtn.setAttribute("aria-pressed", String(dislikedIds.has(id)));
+  setAttr(likeBtn, "aria-pressed", String(likedIds.has(id)));
+  setAttr(dislikeBtn, "aria-pressed", String(dislikedIds.has(id)));
   const heroTrack = recent[0] ?? player.current;
   const heroLike = document.querySelector<HTMLButtonElement>("#home-hero-like");
   if (heroLike && heroTrack) {
@@ -1694,6 +1789,58 @@ function trapNpFocus(event: KeyboardEvent) {
   }
 }
 
+const modalStack: { modal: HTMLElement; opener: HTMLElement }[] = [];
+
+function modalFocusable(modal: HTMLElement): HTMLElement[] {
+  return [...modal.querySelectorAll<HTMLElement>("button, input, select, [tabindex]:not([tabindex='-1'])")]
+    .filter((element) => !element.hasAttribute("disabled"));
+}
+
+function openModal(selector: string, opener: HTMLElement) {
+  const modal = $<HTMLElement>(selector);
+  if (modalStack.some((entry) => entry.modal === modal)) return;
+  if (modalStack.length === 0) {
+    $<HTMLElement>(".shell").inert = true;
+    $<HTMLElement>(".player").inert = true;
+  }
+  modalStack.push({ modal, opener });
+  modal.classList.remove("hidden");
+  modalFocusable(modal)[0]?.focus();
+}
+
+function closeTopModal() {
+  const entry = modalStack.pop();
+  if (!entry) return;
+  entry.modal.classList.add("hidden");
+  if (entry.modal.id === "cookies-modal") void api.closeLogin();
+  if (modalStack.length) {
+    entry.opener.focus();
+  } else {
+    $<HTMLElement>(".shell").inert = false;
+    $<HTMLElement>(".player").inert = false;
+    entry.opener.focus();
+  }
+}
+
+function trapModalFocus(event: KeyboardEvent) {
+  const modal = modalStack[modalStack.length - 1]?.modal;
+  if (!modal) return;
+  const focusable = modalFocusable(modal);
+  if (!focusable.length) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (!focusable.includes(document.activeElement as HTMLElement)) {
+    event.preventDefault();
+    (event.shiftKey ? last : first).focus();
+  } else if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
 function lyricsHtml(): string {
   if (lyricsError) {
     return `<p class="lyrics-empty">No se pudo cargar la letra. <button class="lyrics-retry" data-lyrics-retry aria-label="Reintentar carga de letra">Reintentar</button></p>`;
@@ -1771,6 +1918,7 @@ function updateLyricButton(active: number) {
 function renderNpLyrics() {
   const body = document.querySelector<HTMLElement>("#np-lyrics");
   if (!body) return;
+  body.classList.toggle("is-plain", !lyricsSynced && lyricLines.length > 0);
   window.clearTimeout(manualTimer);
   manualOffset = 0;
   manualUntil = 0;
@@ -1801,6 +1949,8 @@ async function loadLyrics(trackId: string, force = false) {
     lyricsSynced = cached.synced;
     lyricsError = false;
     lyricsLoading = false;
+    lastLyricId = trackId;
+    if (lastRenderedLyricTrack === trackId) return;
   } else {
     if (trackId === lastLyricId && !force) return;
     lastLyricId = trackId;
@@ -1827,6 +1977,7 @@ async function loadLyrics(trackId: string, force = false) {
     lyricsLoading = false;
   }
   lastLyricIndex = -1;
+  lastRenderedLyricTrack = trackId;
   renderPanelLyrics();
   renderNpLyrics();
 }
@@ -1873,14 +2024,11 @@ function updateLyricsHighlight(force = false) {
 function openCookies() {
   debug("modal:cookies:open", { connected: Boolean(player.cookiePath) });
   $<HTMLInputElement>("#cookies-path").value = player.cookiePath ?? "";
-  $<HTMLElement>("#cookies-modal").classList.remove("hidden");
-  $<HTMLButtonElement>("#btn-login").focus();
+  openModal("#cookies-modal", $<HTMLElement>("#cookies-btn"));
 }
 
 function closeCookies() {
-  $<HTMLElement>("#cookies-modal").classList.add("hidden");
-  void api.closeLogin();
-  $<HTMLButtonElement>("#cookies-btn").focus();
+  closeTopModal();
 }
 
 async function importCookies() {
@@ -1918,7 +2066,7 @@ function openContextMenu(event: MouseEvent) {
   let index = 0;
   if (card) {
     const [key, raw] = (card.dataset.track ?? "").split(":");
-    list = key === "liked" ? liked : key === "recent" ? recent : results;
+    list = listFromKey(key);
     index = Number(raw);
     track = list[index] ?? null;
   } else if (queueRow) {
@@ -1926,7 +2074,7 @@ function openContextMenu(event: MouseEvent) {
     index = Number(queueRow.dataset.q);
     track = list[index] ?? null;
   } else if (trackRow) {
-    list = results;
+    list = listFromKey(trackRow.closest<HTMLElement>("[data-list]")?.dataset.list);
     index = Number(trackRow.dataset.index);
     track = list[index] ?? null;
   } else if (inPlayer) {
@@ -1942,7 +2090,16 @@ function openContextMenu(event: MouseEvent) {
   if (track) {
     const current = track;
     items.push({ label: "Reproducir", action: () => void player.playQueue(list, index) });
-    items.push({ label: "Añadir a la cola", action: () => player.addToQueue(current) });
+    items.push({ label: "Añadir a la cola", action: () => { player.addToQueue(current); renderQueue(); } });
+    items.push({ label: "Reproducir a continuación", action: () => { player.playNext(current); renderQueue(); } });
+    if (current.artistId) {
+      const id = current.artistId;
+      items.push({ label: "Ir al artista", action: () => { if (npViewOpen) closeNowPlaying(); void openArtist(id); } });
+    }
+    if (current.albumId) {
+      const id = current.albumId;
+      items.push({ label: "Ir al álbum", action: () => { if (npViewOpen) closeNowPlaying(); void openAlbum(id); } });
+    }
     items.push({
       label: likedIds.has(current.id) ? "Quitar de Me gusta" : "Me gusta",
       action: () => void rateCurrent(likedIds.has(current.id) ? "remove" : "like"),
@@ -1973,9 +2130,31 @@ function bindEvents() {
     window.clearTimeout(suggestTimer);
     suggestTimer = window.setTimeout(renderSuggestions, 180);
   });
+  searchInput.addEventListener("focus", () => {
+    if (!searchInput.value.trim()) renderSuggestions();
+  });
   searchInput.addEventListener("keydown", (event) => {
+    const box = $<HTMLElement>("#search-suggestions");
+    const buttons = [...box.querySelectorAll<HTMLButtonElement>(".search-suggestion")];
+    if (event.key === "Escape") {
+      hideSuggestions();
+      return;
+    }
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      if (box.hidden || !buttons.length) return;
+      event.preventDefault();
+      suggestIndex = event.key === "ArrowDown"
+        ? (suggestIndex + 1) % buttons.length
+        : (suggestIndex - 1 + buttons.length) % buttons.length;
+      buttons.forEach((button, i) => button.classList.toggle("is-active", i === suggestIndex));
+      return;
+    }
     if (event.key === "Enter") {
-      $<HTMLElement>("#search-suggestions").hidden = true;
+      if (!box.hidden && suggestIndex >= 0 && buttons[suggestIndex]) {
+        buttons[suggestIndex].click();
+        return;
+      }
+      hideSuggestions();
       void doSearch();
     }
   });
@@ -1984,6 +2163,12 @@ function bindEvents() {
     openNowPlaying(event.currentTarget as HTMLElement);
   });
   $<HTMLButtonElement>("#np-back").onclick = closeNowPlaying;
+  $<HTMLButtonElement>("#np-view-artist").onclick = () => {
+    const track = player.current;
+    if (!track?.artistId) return;
+    closeNowPlaying();
+    void openArtist(track.artistId);
+  };
   $<HTMLElement>("#np-view").addEventListener("click", (event) => {
     const target = event.target as HTMLElement;
     const action = target.closest<HTMLElement>("[data-np-action]")?.dataset.npAction;
@@ -2047,7 +2232,7 @@ function bindEvents() {
   const npSeek = $<HTMLInputElement>("#np-seek");
   npSeek.oninput = () => {
     const duration = player.audio.duration;
-    if (Number.isFinite(duration) && duration > 0) player.seek((Number(npSeek.value) / 1000) * duration);
+    if (Number.isFinite(duration) && duration > 0) player.seek(Number(npSeek.value) / 1000);
   };
   npSeek.onkeydown = (event) => {
     const duration = player.audio.duration;
@@ -2175,7 +2360,7 @@ function bindEvents() {
     if (npViewOpen) closeNowPlaying();
     compact = !compact;
     const win = getCurrentWindow();
-    await win.setSize(new PhysicalSize(compact ? 420 : 1180, compact ? 260 : 760));
+    await win.setSize(compact ? new LogicalSize(360, 150) : new PhysicalSize(1180, 760));
     document.querySelector(".app")?.classList.toggle("compact", compact);
     if (compact) {
       miniPinned = true;
@@ -2190,13 +2375,11 @@ function bindEvents() {
 
   $<HTMLButtonElement>("#shortcuts-btn").onclick = () => {
     debug("modal:shortcuts:open");
-    $<HTMLElement>("#shortcuts-modal").classList.remove("hidden");
-    $<HTMLButtonElement>("#shortcuts-close").focus();
+    openModal("#shortcuts-modal", $<HTMLButtonElement>("#shortcuts-btn"));
   };
   $<HTMLButtonElement>("#shortcuts-close").onclick = () => {
     debug("modal:shortcuts:close");
-    $<HTMLElement>("#shortcuts-modal").classList.add("hidden");
-    $<HTMLButtonElement>("#shortcuts-btn").focus();
+    closeTopModal();
   };
   $<HTMLButtonElement>("#btn-queue").onclick = () => {
     queuePanel.classList.toggle("hidden");
@@ -2206,7 +2389,10 @@ function bindEvents() {
     }
     renderToggleStates();
   };
-  $<HTMLButtonElement>("#queue-close").onclick = () => queuePanel.classList.add("hidden");
+  $<HTMLButtonElement>("#queue-close").onclick = () => {
+    queuePanel.classList.add("hidden");
+    renderToggleStates();
+  };
   $<HTMLButtonElement>("#btn-lyrics").onclick = () => {
     const panel = $<HTMLElement>("#lyrics-panel");
     lyricsOpen = panel.classList.contains("hidden");
@@ -2218,6 +2404,11 @@ function bindEvents() {
   $<HTMLButtonElement>("#lyrics-close").onclick = () => {
     $<HTMLElement>("#lyrics-panel").classList.add("hidden");
     lyricsOpen = false;
+    renderToggleStates();
+  };
+  $<HTMLButtonElement>("#queue-clear").onclick = () => {
+    player.clearUpcoming();
+    renderQueue();
   };
   $<HTMLButtonElement>("#btn-pin").onclick = async () => {
     pinned = !pinned;
@@ -2286,6 +2477,23 @@ function bindEvents() {
       openNowPlaying(nexus);
       return;
     }
+    const targetEl = event.target as HTMLElement;
+    const typing = targetEl.tagName === "INPUT" || targetEl.tagName === "TEXTAREA" || targetEl.isContentEditable;
+    const searchShortcut = (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k";
+    if (!modalStack.length && !npViewOpen && (searchShortcut || (event.key === "/" && !typing))) {
+      event.preventDefault();
+      searchInput.focus();
+      searchInput.select();
+      return;
+    }
+    if (modalStack.length && event.key === "Escape") {
+      closeTopModal();
+      return;
+    }
+    if (modalStack.length && event.key === "Tab") {
+      trapModalFocus(event);
+      return;
+    }
     if (event.key === "Escape" && npViewOpen) {
       closeNowPlaying();
       return;
@@ -2317,20 +2525,6 @@ function bindEvents() {
       contextMenu.hidden = true;
       return;
     }
-    if (event.key === "Escape" && statsOpen) {
-      statsModal.classList.add("hidden");
-      $<HTMLButtonElement>("#shortcuts-btn").focus();
-      return;
-    }
-    if (event.key === "Escape" && cookiesOpen) {
-      closeCookies();
-      return;
-    }
-    if (event.key === "Escape" && shortcutsOpen) {
-      shortcutsModal.classList.add("hidden");
-      $<HTMLButtonElement>("#shortcuts-btn").focus();
-      return;
-    }
     const tag = (event.target as HTMLElement).tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || cookiesOpen || shortcutsOpen || statsOpen) return;
     if (event.code === "Space") {
@@ -2354,6 +2548,11 @@ async function start() {
   showSkeleton("hero");
   await player.init();
   void api.updateYtdlp().then((result) => debug("ytdlp:update", result)).catch((error) => debug("ytdlp:error", { error: String(error) }));
+  void appDataDir().then((dir) => {
+    const input = $<HTMLInputElement>("#backup-path");
+    const separator = dir.endsWith("\\") || dir.endsWith("/") ? "" : "\\";
+    input.value = `${dir}${separator}yt-music-backup.json`;
+  }).catch(() => undefined);
   const rateSelect = $<HTMLSelectElement>("#playback-rate");
   rateSelect.value = String(player.playbackRateValue);
   rateSelect.onchange = () => {
@@ -2362,13 +2561,9 @@ async function start() {
   };
   $<HTMLButtonElement>("#btn-stats").onclick = () => {
     renderStats();
-    $<HTMLElement>("#stats-modal").classList.remove("hidden");
-    $<HTMLButtonElement>("#stats-close").focus();
+    openModal("#stats-modal", $<HTMLElement>("#btn-stats"));
   };
-  $<HTMLButtonElement>("#stats-close").onclick = () => {
-    $<HTMLElement>("#stats-modal").classList.add("hidden");
-    $<HTMLButtonElement>("#shortcuts-btn").focus();
-  };
+  $<HTMLButtonElement>("#stats-close").onclick = closeTopModal;
   $<HTMLButtonElement>("#btn-export").onclick = () => void exportBackup();
   $<HTMLButtonElement>("#btn-import").onclick = () => void importBackup();
   $<HTMLButtonElement>("#volume").value = String(player.vol);
@@ -2399,6 +2594,7 @@ async function start() {
   document.addEventListener("pointerdown", (event) => {
     const menu = $<HTMLElement>("#context-menu");
     if (!menu.hidden && !menu.contains(event.target as Node)) menu.hidden = true;
+    if (!(event.target as HTMLElement).closest(".search-wrap")) hideSuggestions();
   }, true);
   document.addEventListener("click", (event) => {
     if (event.button !== 0) {

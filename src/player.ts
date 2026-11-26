@@ -245,6 +245,24 @@ export class Player {
     this.emit();
   }
 
+  playNext(track: Track) {
+    if (!this.queue.length) {
+      this.queue = [track];
+      this.index = 0;
+    } else {
+      this.queue.splice(this.index + 1, 0, track);
+    }
+    this.persist();
+    this.emit();
+  }
+
+  clearUpcoming() {
+    if (this.index < 0) return;
+    this.queue.splice(this.index + 1);
+    this.persist();
+    this.emit();
+  }
+
   removeFromQueue(index: number) {
     if (index < 0 || index >= this.queue.length || index === this.index) return;
     this.queue.splice(index, 1);
