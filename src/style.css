@@ -1075,6 +1075,13 @@ input[type="range"]::-moz-range-thumb { width: 11px; height: 11px; border: 2px s
 .shortcuts-grid { display: grid; grid-template-columns: auto 1fr; gap: var(--s3) var(--s5); font-size: 13px; }
 .shortcuts-grid span:nth-child(odd) { color: var(--accent); font-weight: 600; }
 .shortcuts-grid span:nth-child(even) { color: var(--muted); }
+.ab-panel { margin-top: var(--s5); padding-top: var(--s4); border-top: 1px solid var(--border); }
+.ab-panel__head { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); font-size: 13px; }
+.ab-panel__head span { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ab-panel__points { display: flex; flex-direction: column; gap: var(--s2); margin-top: var(--s3); }
+.ab-panel__points > div { display: grid; grid-template-columns: 20px 48px 1fr 1fr; align-items: center; gap: var(--s2); }
+.ab-panel__points b { color: var(--accent); }
+.ab-panel__points span { color: var(--muted); font-variant-numeric: tabular-nums; }
 .stats-list { display: flex; flex-direction: column; gap: var(--s1); margin-bottom: var(--s5); }
 .stats-row { display: grid; grid-template-columns: 24px 1fr; gap: 2px var(--s3); padding: 8px 10px; border-radius: var(--radius-sm); background: var(--glass); font-size: 13px; }
 .stats-row span:first-child { color: var(--accent); font-weight: 700; }
@@ -1152,6 +1159,9 @@ input[type="range"]::-moz-range-thumb { width: 11px; height: 11px; border: 2px s
 .np-wave-input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
 .np-ctrl:focus-visible, .np-play:focus-visible, .np-view__close:focus-visible, .np-lyrics-now:focus-visible, .np-view:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .np-view__times { position: absolute; left: 0; right: 0; bottom: 0; display: flex; justify-content: space-between; color: #ececf2; font-size: 12px; font-variant-numeric: tabular-nums; }
+.np-view__ab-status { position: absolute; left: 50%; transform: translateX(-50%); display: flex; gap: 12px; }
+.np-view__ab-status button { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.np-view__ab-status button:hover { color: var(--np-tint); }
 .np-view__controls { display: flex; align-items: center; gap: 6px; width: 100%; }
 .np-ctrl { position: relative; width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center; color: var(--text); background: var(--glass); flex: 0 0 auto; }
 .np-ctrl.active { color: #fff; background: rgba(255,255,255,.16); }

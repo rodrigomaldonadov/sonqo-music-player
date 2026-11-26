@@ -190,6 +190,86 @@ const formatTime = (seconds: number) => {
   return `${m}:${s.toString().padStart(2, "0")}`;
 };
 
+type AbPoints = Record<string, { a?: number; b?: number }>;
+const AB_STORAGE_KEY = "ytm.abPoints";
+let abPoints: AbPoints = {};
+try {
+  abPoints = JSON.parse(localStorage.getItem(AB_STORAGE_KEY) ?? "{}") as AbPoints;
+} catch {
+  abPoints = {};
+}
+
+function currentAbPoints(): { a?: number; b?: number } {
+  const id = player.current?.id;
+  return id ? abPoints[id] ?? {} : {};
+}
+
+function saveAbPoints() {
+  localStorage.setItem(AB_STORAGE_KEY, JSON.stringify(abPoints));
+}
+
+function renderAbStatus() {
+  const points = currentAbPoints();
+  const hasTrack = Boolean(player.current);
+  const a = points.a == null ? "—" : formatTime(points.a);
+  const b = points.b == null ? "—" : formatTime(points.b);
+  setText($<HTMLElement>("#np-ab-a"), `A ${a}`);
+  setText($<HTMLElement>("#np-ab-b"), `B ${b}`);
+  setText($<HTMLElement>("#ab-a-value"), a);
+  setText($<HTMLElement>("#ab-b-value"), b);
+  setText($<HTMLElement>("#ab-track-name"), player.current?.title ?? "Sin canción");
+  const disabled = (selector: string, value: boolean) => {
+    const button = document.querySelector<HTMLButtonElement>(selector);
+    if (button) button.disabled = value;
+  };
+  disabled("#ab-set-a", !hasTrack);
+  disabled("#ab-set-b", !hasTrack);
+  disabled("#ab-jump-a", points.a == null);
+  disabled("#ab-jump-b", points.b == null);
+  disabled("#ab-swap", points.a == null || points.b == null);
+  disabled("#ab-clear", points.a == null && points.b == null);
+}
+
+function setAbPoint(point: "a" | "b") {
+  const track = player.current;
+  if (!track) return;
+  const value = player.audio.currentTime;
+  const points = { ...currentAbPoints(), [point]: value };
+  abPoints[track.id] = points;
+  saveAbPoints();
+  renderAbStatus();
+  showToast(`Punto ${point.toUpperCase()} fijado en ${formatTime(value)}`, "success");
+}
+
+function jumpAb(point: "a" | "b") {
+  const value = currentAbPoints()[point];
+  const duration = player.audio.duration;
+  if (value == null || !Number.isFinite(duration) || duration <= 0) {
+    showToast(`El punto ${point.toUpperCase()} aún no está fijado`, "info");
+    return;
+  }
+  player.seek(Math.min(1, Math.max(0, value / duration)));
+}
+
+function swapAb() {
+  const track = player.current;
+  const points = currentAbPoints();
+  if (!track || points.a == null || points.b == null) return;
+  abPoints[track.id] = { a: points.b, b: points.a };
+  saveAbPoints();
+  renderAbStatus();
+  showToast("Puntos A y B intercambiados", "success");
+}
+
+function clearAb() {
+  const track = player.current;
+  if (!track) return;
+  delete abPoints[track.id];
+  saveAbPoints();
+  renderAbStatus();
+  showToast("Puntos A-B eliminados", "info");
+}
+
 app.innerHTML = `
   <div class="app">
     <header class="titlebar" data-tauri-drag-region>
@@ -341,7 +421,7 @@ app.innerHTML = `
             </div>
             <span class="np-wave-tip" id="np-wave-tip" hidden></span>
             <input type="range" class="np-wave-input" id="np-seek" min="0" max="1000" value="0" step="1" aria-label="Progreso de reproducción" aria-valuetext="0:00 de 0:00" />
-            <div class="np-view__times"><span id="np-time-current">0:00</span><span id="np-time-total">0:00</span></div>
+            <div class="np-view__times"><span id="np-time-current">0:00</span><div class="np-view__ab-status"><button id="np-ab-a" data-ab-jump="a" title="Ir al punto A">A —</button><button id="np-ab-b" data-ab-jump="b" title="Ir al punto B">B —</button></div><span id="np-time-total">0:00</span></div>
           </div>
           <div class="np-view__controls">
             <button class="np-ctrl" data-np-action="shuffle" aria-label="Aleatorio">${icon("Shuffle", 16)}</button>
@@ -370,6 +450,8 @@ app.innerHTML = `
         <span>Flecha derecha</span><span>Avanzar 5 s</span>
         <span>Teclas multimedia</span><span>Reproducir/pausar, anterior y siguiente</span>
         <span>Ctrl + K</span><span>Ir a la búsqueda</span>
+        <span>A / B</span><span>Fijar puntos de comparación</span>
+        <span>Mayús + A / B</span><span>Saltar al punto A o B</span>
         <span>Esc</span><span>Cerrar ventanas emergentes</span>
       </div>
       <label class="progress-style" for="playback-rate">Velocidad de reproducción</label>
@@ -387,6 +469,14 @@ app.innerHTML = `
         <option value="-14">−14 LUFS</option>
         <option value="-16">−16 LUFS</option>
       </select>
+      <div class="ab-panel">
+        <div class="ab-panel__head"><strong>Puntos A-B</strong><span id="ab-track-name">Sin canción</span></div>
+        <div class="ab-panel__points">
+          <div><b>A</b><span id="ab-a-value">—</span><button class="btn-secondary" id="ab-set-a">Fijar A</button><button class="btn-secondary" id="ab-jump-a">Ir a A</button></div>
+          <div><b>B</b><span id="ab-b-value">—</span><button class="btn-secondary" id="ab-set-b">Fijar B</button><button class="btn-secondary" id="ab-jump-b">Ir a B</button></div>
+        </div>
+        <div class="modal__actions modal__actions--top"><button class="btn-secondary" id="ab-swap">Intercambiar</button><button class="btn-secondary" id="ab-clear">Eliminar</button></div>
+      </div>
       <label class="progress-style" for="backup-path">Respaldo (archivo .json)</label>
       <input id="backup-path" class="progress-style" type="text" placeholder="C:\\Users\\tu-usuario\\yt-music-backup.json" />
       <div class="modal__actions">
@@ -2189,6 +2279,11 @@ function bindEvents() {
   };
   $<HTMLElement>("#np-view").addEventListener("click", (event) => {
     const target = event.target as HTMLElement;
+    const abJump = target.closest<HTMLElement>("[data-ab-jump]")?.dataset.abJump;
+    if (abJump === "a" || abJump === "b") {
+      jumpAb(abJump);
+      return;
+    }
     const action = target.closest<HTMLElement>("[data-np-action]")?.dataset.npAction;
     if (action) {
       if (action === "queue") {
@@ -2504,6 +2599,13 @@ function bindEvents() {
       searchInput.select();
       return;
     }
+    const abKey = event.key.toLowerCase();
+    if (!modalStack.length && !typing && player.current && !event.ctrlKey && !event.metaKey && !event.altKey && (abKey === "a" || abKey === "b")) {
+      event.preventDefault();
+      if (event.shiftKey) jumpAb(abKey);
+      else setAbPoint(abKey);
+      return;
+    }
     if (modalStack.length && event.key === "Escape") {
       closeTopModal();
       return;
@@ -2584,6 +2686,13 @@ async function start() {
     player.setNormalization(value === 0 ? null : value);
     debug("playback:normalization", { target: player.normalizationTarget });
   };
+  $<HTMLButtonElement>("#ab-set-a").onclick = () => setAbPoint("a");
+  $<HTMLButtonElement>("#ab-set-b").onclick = () => setAbPoint("b");
+  $<HTMLButtonElement>("#ab-jump-a").onclick = () => jumpAb("a");
+  $<HTMLButtonElement>("#ab-jump-b").onclick = () => jumpAb("b");
+  $<HTMLButtonElement>("#ab-swap").onclick = swapAb;
+  $<HTMLButtonElement>("#ab-clear").onclick = clearAb;
+  renderAbStatus();
   $<HTMLButtonElement>("#btn-stats").onclick = () => {
     renderStats();
     openModal("#stats-modal", $<HTMLElement>("#btn-stats"));
@@ -2601,6 +2710,7 @@ async function start() {
     debug("audio:track-change", { id: track.id });
     player.addPlay(track);
     applyGlobalAccent(track);
+    renderAbStatus();
     void ensureSuggestions(track);
   });
   for (const name of ["play", "pause", "ended", "error"] as const) {
