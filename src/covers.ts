@@ -1,4 +1,3 @@
-import { getColor, getSwatches } from "colorthief";
 import type { Track } from "./types";
 
 const cache = new Map<string, string>();
@@ -158,6 +157,7 @@ export function getPalette(url: string): Promise<CoverPalette> {
   return loadImage(url).then(async (image) => {
     if (!image) return FALLBACK;
     try {
+      const { getColor, getSwatches } = await import("colorthief");
       const swatches = await getSwatches(image, { colorCount: 6, colorSpace: "oklch" });
       const roles = ["Vibrant", "LightVibrant", "DarkVibrant", "Muted", "LightMuted", "DarkMuted"] as const;
       const primary = swatches.Vibrant?.color ?? (await getColor(image));

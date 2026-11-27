@@ -34,7 +34,6 @@ import {
 } from "lucide";
 import { getCurrentWindow, LogicalSize, PhysicalSize } from "@tauri-apps/api/window";
 import { appDataDir } from "@tauri-apps/api/path";
-import { HSStaticMethods } from "preline";
 import { emit, listen } from "@tauri-apps/api/event";
 import { api } from "./api";
 import { getArtworkCandidates, getArtworkUrl, getPalette, getCoverUrl, isCoverLetterboxed } from "./covers";
@@ -1126,8 +1125,9 @@ function bindAddButtons() {
   });
 }
 
-function initPreline() {
+async function initPreline() {
   try {
+    const { HSStaticMethods } = await import("preline");
     HSStaticMethods.autoInit();
   } catch {
     // Los componentes de Preline son opcionales; la UI sigue funcionando sin ellos.
@@ -1951,7 +1951,7 @@ function renderContent() {
   }
   bindShimmers();
   bindAddButtons();
-  initPreline();
+  void initPreline();
 }
 
 function updateNav() {
