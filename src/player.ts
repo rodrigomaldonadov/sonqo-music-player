@@ -567,7 +567,8 @@ export class Player {
         this.audio.addEventListener("error", finish);
         window.setTimeout(finish, 1500);
       });
-      if (seq !== this.playSeq || this.current?.id !== id || this.audio.error) return;
+      if (seq !== this.playSeq || this.current?.id !== id) return;
+      if (this.audio.error) throw new Error("El stream renovado tampoco se pudo cargar. Pulsa «Reintentar».");
       if (resumeAt > 0 && Number.isFinite(this.audio.duration)) {
         this.audio.currentTime = Math.min(resumeAt, Math.max(0, this.audio.duration - 0.25));
       }
@@ -822,8 +823,8 @@ export class Player {
 
   toggle() {
     if (!this.current) return;
-    if (!this.audio.src) {
-      void this.playAt(this.index);
+    if (!this.audio.src || this.audio.error) {
+      void this.playAt(this.index, Boolean(this.audio.error));
       return;
     }
     if (this.audio.paused) void this.audio.play();

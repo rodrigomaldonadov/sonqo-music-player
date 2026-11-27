@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "test:recovery": "node --test tests/test_player_recovery.cjs",
     "tauri": "tauri"
   },
   "devDependencies": {
