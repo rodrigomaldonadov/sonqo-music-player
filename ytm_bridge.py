@@ -27,6 +27,7 @@ import subprocess
 import sys
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from statistics import median
 
 
@@ -407,19 +408,24 @@ def find_alternatives(video_id, title, artist, duration, album, cookies):
     if album_name:
         matches.sort(key=album_rank)
 
-    alternatives = []
-    for item in matches[:6]:
+    def validate(item):
         try:
             url, _ = _stream_once(item["videoId"], cookies)
         except Exception:  # Un candidato fallido no impide probar los demás.
-            continue
+            return None
         if not url:
-            continue
+            return None
         track = _track(item)
-        if track:
-            track["thumbnail"] = f"https://i.ytimg.com/vi/{track['id']}/hqdefault.jpg"
-            alternatives.append({"track": track, "url": url})
-    return alternatives
+        if not track:
+            return None
+        track["thumbnail"] = f"https://i.ytimg.com/vi/{track['id']}/hqdefault.jpg"
+        return {"track": track, "url": url}
+
+    candidates = matches[:6]
+    if not candidates:
+        return []
+    with ThreadPoolExecutor(max_workers=min(3, len(candidates))) as pool:
+        return [alternative for alternative in pool.map(validate, candidates) if alternative]
 
 
 def artist_page(browse_id, cookies):

@@ -88,11 +88,14 @@ class AlternativeTests(unittest.TestCase):
             song("PLAYABLE"),
         ]
         url = "https://example.invalid/audio?sig=SECRET"
-        stream_once.side_effect = [
-            ("", ["El vídeo no está disponible"]),
-            RuntimeError("fallo del extractor " + url),
-            (url, []),
-        ]
+        def resolve(candidate_id, cookies):
+            if candidate_id == "PLAYABLE":
+                return url, []
+            if candidate_id == "ERROR":
+                raise RuntimeError("fallo del extractor " + url)
+            return "", ["El vídeo no está disponible"]
+
+        stream_once.side_effect = resolve
         stdout = io.StringIO()
         stderr = io.StringIO()
 
@@ -103,9 +106,9 @@ class AlternativeTests(unittest.TestCase):
         self.assertEqual(result[0]["url"], url)
         self.assertEqual(stdout.getvalue(), "")
         self.assertEqual(stderr.getvalue(), "")
-        self.assertEqual(
-            stream_once.call_args_list,
+        stream_once.assert_has_calls(
             [call("UNAVAILABLE", None), call("ERROR", None), call("PLAYABLE", None)],
+            any_order=True,
         )
 
     @patch("ytm_bridge._stream_once")
@@ -114,17 +117,16 @@ class AlternativeTests(unittest.TestCase):
         other = song("OTHER", album="Otro álbum")
         same = song("SAME", album="Álbum original")
         client.return_value.search.return_value = [other, same]
-        stream_once.side_effect = [
-            ("https://example.invalid/other", []),
-            ("https://example.invalid/same", []),
-        ]
+        stream_once.side_effect = lambda candidate_id, cookies: (
+            f"https://example.invalid/{candidate_id.lower()}", []
+        )
 
         result = find_alternatives(
             "ORIGINAL", "Canción", "Artista", "3:45", "Álbum original", None
         )
 
         self.assertEqual([option["track"]["id"] for option in result], ["SAME", "OTHER"])
-        self.assertEqual(stream_once.call_args_list, [call("SAME", None), call("OTHER", None)])
+        stream_once.assert_has_calls([call("SAME", None), call("OTHER", None)], any_order=True)
 
     @patch("ytm_bridge._stream_once")
     @patch("ytm_bridge._client")
@@ -134,25 +136,24 @@ class AlternativeTests(unittest.TestCase):
             song("MISSING_ARTIST", artists=("Álvaro",)),
             song("TWO", artists=("ALVARO", "n-slow - topic")),
         ]
-        stream_once.side_effect = [
-            ("https://example.invalid/one", []),
-            ("https://example.invalid/two", []),
-        ]
+        stream_once.side_effect = lambda candidate_id, cookies: (
+            f"https://example.invalid/{candidate_id.lower()}", []
+        )
 
         result = find_alternatives(
             "ORIGINAL", "Canción", "Álvaro, N'Slow", "3:45", "", None
         )
 
         self.assertEqual([option["track"]["id"] for option in result], ["ONE", "TWO"])
-        self.assertEqual(stream_once.call_args_list, [call("ONE", None), call("TWO", None)])
+        stream_once.assert_has_calls([call("ONE", None), call("TWO", None)], any_order=True)
 
     @patch("ytm_bridge._stream_once")
     @patch("ytm_bridge._client")
     def test_validates_at_most_six_candidates(self, client, stream_once):
         client.return_value.search.return_value = [song(f"ALT{index}") for index in range(7)]
-        stream_once.side_effect = [
-            (f"https://example.invalid/{index}", []) for index in range(6)
-        ]
+        stream_once.side_effect = lambda candidate_id, cookies: (
+            f"https://example.invalid/{candidate_id}", []
+        )
 
         result = find_alternatives("ORIGINAL", "Canción", "Artista", "3:45", "", None)
 
