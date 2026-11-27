@@ -175,6 +175,8 @@ def _resolve_stream(video_id, cookies, selector):
 
 UPDATE_MARKER = os.path.join(os.path.expanduser("~"), ".ytmusicme", "ytdlp-check")
 UPDATE_INTERVAL = 7 * 24 * 3600
+FORCED_UPDATE_MARKER = UPDATE_MARKER + ".forced"
+FORCED_UPDATE_INTERVAL = 3600
 _updated_once = False
 
 
@@ -187,7 +189,7 @@ def _version():
 
 
 def update_ytdlp(force=False):
-    """Actualiza yt-dlp como máximo una vez por semana (o una vez por sesión si falla un stream)."""
+    """Actualiza yt-dlp como máximo una vez por semana o una vez por proceso forzado."""
     global _updated_once
     now = time.time()
     if not force and os.path.exists(UPDATE_MARKER):
@@ -212,6 +214,21 @@ def update_ytdlp(force=False):
         return {"updated": True, "version": _version()}
     except Exception as exc:
         return {"updated": False, "version": _version(), "error": str(exc)[:300]}
+
+
+def _force_update_ytdlp():
+    """Limita actualizaciones automáticas entre procesos independientes del puente."""
+    now = time.time()
+    try:
+        if os.path.exists(FORCED_UPDATE_MARKER):
+            if now - os.path.getmtime(FORCED_UPDATE_MARKER) < FORCED_UPDATE_INTERVAL:
+                return {"updated": False, "version": _version(), "throttled": True}
+        os.makedirs(os.path.dirname(FORCED_UPDATE_MARKER), exist_ok=True)
+        with open(FORCED_UPDATE_MARKER, "w", encoding="utf-8") as handle:
+            handle.write(str(now))
+    except OSError:
+        pass
+    return update_ytdlp(force=True)
 
 
 UNAVAILABLE_REASONS = (
@@ -252,9 +269,9 @@ def stream(video_id, cookies):
         return {"url": url}
     if _source_unavailable(errors):
         raise _stream_error(errors)
-    # YouTube cambia el formato con frecuencia: actualizamos una vez por sesión
-    # y repetimos la resolución antes de rendirnos.
-    update_ytdlp(force=True)
+    # YouTube cambia el formato con frecuencia: actualizamos como máximo una vez
+    # por hora entre procesos y repetimos la resolución antes de rendirnos.
+    _force_update_ytdlp()
     url, errors = _stream_once(video_id, cookies)
     if url:
         return {"url": url}

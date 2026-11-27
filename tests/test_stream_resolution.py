@@ -1,8 +1,11 @@
+import os
 import subprocess
+import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
-from ytm_bridge import _resolve_stream, stream
+from ytm_bridge import _force_update_ytdlp, _resolve_stream, stream, update_ytdlp
 
 
 class StreamResolutionTests(unittest.TestCase):
@@ -45,7 +48,7 @@ class StreamResolutionTests(unittest.TestCase):
         self.assertEqual(url, "https://example.invalid/videoplayback?token=VALUE")
         self.assertEqual(reason, "")
 
-    @patch("ytm_bridge.update_ytdlp")
+    @patch("ytm_bridge._force_update_ytdlp")
     @patch("ytm_bridge.subprocess.run")
     def test_unavailable_stream_skips_repeated_formats_and_update(self, run, update):
         run.return_value = subprocess.CompletedProcess(
@@ -67,7 +70,7 @@ class StreamResolutionTests(unittest.TestCase):
         self.assertEqual(run.call_count, 1)
         update.assert_not_called()
 
-    @patch("ytm_bridge.update_ytdlp")
+    @patch("ytm_bridge._force_update_ytdlp")
     @patch("ytm_bridge.subprocess.run")
     def test_unavailable_stream_still_checks_cookies_once(self, run, update):
         run.return_value = subprocess.CompletedProcess(
@@ -84,7 +87,7 @@ class StreamResolutionTests(unittest.TestCase):
         self.assertEqual(run.call_count, 2)
         update.assert_not_called()
 
-    @patch("ytm_bridge.update_ytdlp")
+    @patch("ytm_bridge._force_update_ytdlp")
     @patch("ytm_bridge.subprocess.run")
     def test_temporary_stream_failure_still_updates_and_retries(self, run, update):
         run.return_value = subprocess.CompletedProcess(
@@ -99,7 +102,52 @@ class StreamResolutionTests(unittest.TestCase):
 
         self.assertIn("Temporary failure", str(caught.exception))
         self.assertEqual(run.call_count, 8)
+        update.assert_called_once_with()
+
+
+class ForcedUpdateTests(unittest.TestCase):
+    @patch("ytm_bridge.update_ytdlp", return_value={"updated": True})
+    def test_throttles_forced_updates_across_processes(self, update):
+        with tempfile.TemporaryDirectory() as tmp, patch(
+            "ytm_bridge.FORCED_UPDATE_MARKER", os.path.join(tmp, "forced")
+        ):
+            first = _force_update_ytdlp()
+            second = _force_update_ytdlp()
+
+        self.assertEqual(first["updated"], True)
+        self.assertEqual(second["throttled"], True)
         update.assert_called_once_with(force=True)
+
+    @patch("ytm_bridge.update_ytdlp", return_value={"updated": True})
+    def test_forced_update_runs_again_after_cooldown(self, update):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = os.path.join(tmp, "forced")
+            with open(marker, "w", encoding="utf-8") as handle:
+                handle.write("old")
+            expired = time.time() - 7200
+            os.utime(marker, (expired, expired))
+            with patch("ytm_bridge.FORCED_UPDATE_MARKER", marker):
+                result = _force_update_ytdlp()
+
+        self.assertEqual(result["updated"], True)
+        update.assert_called_once_with(force=True)
+
+    @patch("ytm_bridge._updated_once", False)
+    @patch("ytm_bridge.subprocess.run")
+    def test_manual_force_update_ignores_stream_cooldown(self, run):
+        with tempfile.TemporaryDirectory() as tmp:
+            update_marker = os.path.join(tmp, "update")
+            forced_marker = os.path.join(tmp, "forced")
+            with open(forced_marker, "w", encoding="utf-8") as handle:
+                handle.write("recent")
+            run.return_value = subprocess.CompletedProcess([], 0, "", "")
+            with patch("ytm_bridge.UPDATE_MARKER", update_marker), patch(
+                "ytm_bridge.FORCED_UPDATE_MARKER", forced_marker
+            ):
+                result = update_ytdlp(force=True)
+
+        self.assertEqual(result["updated"], True)
+        run.assert_called_once()
 
 
 if __name__ == "__main__":
