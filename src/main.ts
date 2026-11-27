@@ -246,23 +246,38 @@ function likeBadge(trackId: string): string {
 function refreshLikeBadges() {
   document.querySelectorAll<HTMLElement>("[data-like-id]").forEach((badge) => {
     const isLiked = likedIds.has(badge.dataset.likeId ?? "");
-    badge.classList.toggle("cover-like--on", isLiked);
-    badge.setAttribute("aria-label", isLiked ? "Marcada como Me gusta" : "Sin Me gusta");
+    if (badge.classList.contains("cover-like--on") !== isLiked) badge.classList.toggle("cover-like--on", isLiked);
+    const label = isLiked ? "Marcada como Me gusta" : "Sin Me gusta";
+    if (badge.getAttribute("aria-label") !== label) badge.setAttribute("aria-label", label);
   });
   const npLike = document.querySelector<HTMLElement>("#np-view [data-np-action='like']");
   npLike?.classList.toggle("active", likedIds.has(player.current?.id ?? ""));
 }
 
 function refreshCovers() {
-  const all = [...liked, ...recent, ...results, ...player.tracks, ...detailTracks(), ...player.localPlaylistEntries.flatMap((playlist) => playlist.tracks)];
-  document.querySelectorAll<HTMLImageElement>("img[data-cover-id]").forEach((image) => {
-    const track = all.find((item) => item.id === image.dataset.coverId);
+  const images = document.querySelectorAll<HTMLImageElement>("img[data-cover-id]");
+  if (!images.length) return;
+  const byId = new Map<string, Track>();
+  for (const track of [...liked, ...recent, ...results, ...player.tracks, ...detailTracks(), ...player.localPlaylistEntries.flatMap((playlist) => playlist.tracks)]) {
+    if (!byId.has(track.id)) byId.set(track.id, track);
+  }
+  images.forEach((image) => {
+    const track = byId.get(image.dataset.coverId ?? "");
     if (!track) return;
     const size = Number(image.dataset.coverSize) || 56;
     const url = getCoverUrl(track, size);
-    if (image.src !== url) image.src = url;
+    if (image.getAttribute("src") !== url) image.src = url;
     image.classList.toggle("cover--letterbox", isCoverLetterboxed(url));
   });
+}
+
+let coverRefreshTimer = 0;
+function scheduleCoverRefresh() {
+  if (coverRefreshTimer) return;
+  coverRefreshTimer = window.setTimeout(() => {
+    coverRefreshTimer = 0;
+    refreshCovers();
+  }, 150);
 }
 
 let view: View = "home";
@@ -1867,6 +1882,7 @@ function renderContent() {
     const progressPercent = hasProgress
       ? Math.min(100, Math.round((player.audio.currentTime / player.audio.duration) * 100))
       : 0;
+    const localPlaylists = player.localPlaylistEntries;
     content.innerHTML = `
       <section class="home-hero" id="home-hero">
         ${last
@@ -1878,9 +1894,9 @@ function renderContent() {
               <span class="home-hero-greeting">${greeting}</span>
               <h1 class="home-hero-title">${escapeHtml(last.title)}</h1>
               <p class="home-hero-artist">${escapeHtml(last.artist)}</p>
-              ${hasProgress ? `<div class="home-hero-progress"><div class="home-hero-progress-fill" style="width:${progressPercent}%"></div></div>` : ""}
+              ${hasProgress ? `<div class="home-hero-progress"><div class="home-hero-progress-fill" style="width:${progressPercent}%"></div></div><p class="home-hero-progress-label">${progressPercent}% completado</p>` : ""}
               <div class="home-hero-actions">
-                <button class="home-hero-play" id="home-hero-play" aria-label="Reproducir ${escapeHtml(last.title)}">${icon("Play", 16)} Reproducir</button>
+                <button class="home-hero-play" id="home-hero-play" aria-label="Reproducir ${escapeHtml(last.title)}">${icon("Play", 16)} ${hasProgress ? "Continuar" : "Reproducir"}</button>
                 <button class="home-hero-like" id="home-hero-like" aria-label="Me gusta">${icon("Heart", 20)}</button>
               </div>
             </div>`
@@ -1889,7 +1905,18 @@ function renderContent() {
               <span class="home-hero-greeting">${greeting}</span>
               <h1 class="home-hero-title">Tu música</h1>
               <p class="home-hero-empty-hint">Busca una canción para empezar.</p>
+              <div class="home-hero-actions">
+                <button class="home-hero-play" id="home-hero-play" aria-label="Buscar música">${icon("Search", 16)} Buscar</button>
+              </div>
             </div>`}
+      </section>
+
+      <section class="home-quick-actions" aria-label="Acciones rápidas">
+        <button class="home-quick-action" data-quick="search" type="button">${icon("Search", 16)} Buscar</button>
+        <button class="home-quick-action" data-quick="dj" type="button">${icon("Blend", 16)} Iniciar DJ</button>
+        <button class="home-quick-action" data-quick="library" type="button">${icon("Library", 16)} Biblioteca</button>
+        <button class="home-quick-action" data-quick="backup" type="button">${icon("Download", 16)} Respaldo</button>
+        <button class="home-quick-action" data-quick="diagnostics" type="button">${icon("ShieldCheck", 16)} Diagnóstico</button>
       </section>
 
       <div class="home-mosaic">
@@ -1900,20 +1927,131 @@ function renderContent() {
       ${carouselHtml("Tus favoritos", liked, "liked")}
       ${carouselHtml("Escuchado recientemente", recent, "recent")}
       ${artistsHtml()}
+
+      ${localPlaylists.length ? `
+        <section class="home-section" aria-labelledby="home-local-playlists-title">
+          <div class="home-section__head">
+            <div>
+              <h2 id="home-local-playlists-title">Playlists locales</h2>
+              <p class="modal__text">${localPlaylists.length} ${localPlaylists.length === 1 ? "playlist guardada en este dispositivo" : "playlists guardadas en este dispositivo"}</p>
+            </div>
+            <button class="btn-secondary" data-home-library type="button">Ver biblioteca</button>
+          </div>
+          <div class="playlist-grid">
+            ${localPlaylists.slice(0, 4).map((playlist) => `
+              <article class="playlist-card playlist-card--local">
+                <button class="playlist-card__open" data-home-pl="${escapeHtml(playlist.id)}" aria-label="${escapeHtml(playlist.title)}. ${playlist.tracks.length} ${playlist.tracks.length === 1 ? "canción" : "canciones"}. Abrir playlist">
+                  <span class="playlist-card__icon">${icon("ListMusic", 24)}</span>
+                  <span class="playlist-card__title">${escapeHtml(playlist.title)}</span>
+                  <span class="playlist-card__count">${playlist.tracks.length} ${playlist.tracks.length === 1 ? "canción" : "canciones"}</span>
+                </button>
+                <div class="playlist-card__actions">
+                  <button class="icon-btn" data-home-pl-play="${escapeHtml(playlist.id)}" title="Reproducir ${escapeHtml(playlist.title)}" aria-label="Reproducir la playlist ${escapeHtml(playlist.title)}" ${playlist.tracks.length ? "" : "disabled"}>${icon("Play", 15)}</button>
+                </div>
+              </article>`).join("")}
+          </div>
+        </section>` : `
+        <section class="home-section home-section--empty" aria-labelledby="home-local-playlists-title">
+          <div class="empty empty--inline">
+            <div class="empty__mark">${icon("ListMusic", 32)}</div>
+            <h2 id="home-local-playlists-title">Playlists locales</h2>
+            <p>Organiza tu música sin iniciar sesión. Se guardan solo en este dispositivo.</p>
+            <button class="btn-secondary" data-home-create-playlist type="button">Crear playlist</button>
+          </div>
+        </section>`}
+
       ${!liked.length && !recent.length ? `
-        <div class="empty empty--inline">
-          <div class="empty__mark">${icon("Music2", 40)}</div>
-          <h1>Empieza a escuchar</h1>
-          <p>Busca una canción o inicia sesión para ver tus «Me gusta».</p>
-        </div>` : ""}`;
+        <section class="home-empty" aria-labelledby="home-empty-title">
+          <div class="empty empty--inline">
+            <div class="empty__mark">${icon("Music2", 40)}</div>
+            <h2 id="home-empty-title">Empieza a escuchar</h2>
+            <p>Busca una canción o inicia sesión para ver tus «Me gusta».</p>
+            <div class="empty__actions">
+              <button class="btn-primary" data-home-search type="button">${icon("Search", 16)} Buscar música</button>
+              ${!player.cookiePath ? `<button class="btn-secondary" data-home-login type="button">${icon("UserRound", 16)} Iniciar sesión</button>` : ""}
+            </div>
+          </div>
+        </section>` : ""}`;
 
     applyHeroColor();
     const heroCover = content.querySelector<HTMLImageElement>("#home-hero-cover");
     heroCover?.addEventListener("load", applyHeroColor, { once: true });
     const heroPlay = content.querySelector<HTMLButtonElement>("#home-hero-play");
-    if (heroPlay) heroPlay.onclick = () => playIndependent(last);
+    if (heroPlay) heroPlay.onclick = () => {
+      if (last) playIndependent(last);
+      else searchInput.focus();
+    };
     const heroLike = content.querySelector<HTMLButtonElement>("#home-hero-like");
     if (heroLike && last) heroLike.onclick = () => void rateCurrent(likedIds.has(last.id) ? "remove" : "like");
+
+    content.querySelectorAll<HTMLButtonElement>("[data-quick]").forEach((button) => {
+      button.onclick = () => {
+        const action = button.dataset.quick;
+        if (action === "search") {
+          view = "search";
+          updateNav();
+          renderContent();
+          window.setTimeout(() => searchInput.focus(), 0);
+          return;
+        }
+        if (action === "dj") {
+          void startDjSession();
+          return;
+        }
+        if (action === "library") {
+          void (async () => {
+            view = "library";
+            updateNav();
+            if (!libraryLoaded) showSkeleton("grid", 6);
+            await loadLibrary();
+            renderContent();
+          })();
+          return;
+        }
+        if (action === "backup") {
+          openModal("#shortcuts-modal", button);
+          return;
+        }
+        if (action === "diagnostics") {
+          openPrivacy();
+        }
+      };
+    });
+
+    content.querySelector<HTMLButtonElement>("[data-home-library]")?.addEventListener("click", () => {
+      void (async () => {
+        view = "library";
+        updateNav();
+        if (!libraryLoaded) showSkeleton("grid", 6);
+        await loadLibrary();
+        renderContent();
+      })();
+    });
+
+    content.querySelectorAll<HTMLButtonElement>("[data-home-pl]").forEach((button) => {
+      button.onclick = () => {
+        void (async () => {
+          selectedLocalPlaylistId = button.dataset.homePl ?? null;
+          view = "library";
+          updateNav();
+          if (!libraryLoaded) showSkeleton("grid", 6);
+          await loadLibrary();
+          renderContent();
+          content.querySelector<HTMLElement>("#local-playlist-title")?.focus();
+        })();
+      };
+    });
+
+    content.querySelectorAll<HTMLButtonElement>("[data-home-pl-play]").forEach((button) => {
+      button.onclick = () => void playLocalPlaylist(button.dataset.homePlPlay ?? "");
+    });
+
+    content.querySelector<HTMLButtonElement>("[data-home-create-playlist]")?.addEventListener("click", () => {
+      openPlaylistEditor("create", null, content.querySelector<HTMLButtonElement>("[data-home-create-playlist]") ?? undefined);
+    });
+
+    content.querySelector<HTMLButtonElement>("[data-home-search]")?.addEventListener("click", () => searchInput.focus());
+    content.querySelector<HTMLButtonElement>("[data-home-login]")?.addEventListener("click", openCookies);
     content.querySelectorAll<HTMLButtonElement>("[data-jump]").forEach((button) => {
       button.onclick = () => {
         const carousel = content.querySelector<HTMLElement>(
@@ -2655,32 +2793,79 @@ async function doSearch() {
   }
 }
 
-async function loadLibrary() {
-  try {
-    playlists = await api.accountPlaylists();
-    debug("library:ok", { source: "webview", count: playlists.length });
-  } catch (err) {
-    debug("library:webview-error", { error: String(err) });
-    try {
-      playlists = await api.playlists();
-      debug("library:fallback", { count: playlists.length });
-    } catch (err2) {
-      debug("library:fallback-error", { error: String(err2) });
+let libraryLoaded = false;
+let libraryLoading: Promise<void> | null = null;
+
+async function loadLibrary(force = false) {
+  if (!force && libraryLoaded) return;
+  if (libraryLoading) {
+    await libraryLoading;
+    return;
+  }
+  libraryLoading = (async () => {
+    if (!player.cookiePath) {
       playlists = [];
+      libraryLoaded = true;
+      return;
     }
+    try {
+      playlists = await api.accountPlaylists();
+      debug("library:ok", { source: "webview", count: playlists.length });
+      libraryLoaded = true;
+    } catch (err) {
+      debug("library:webview-error", { error: String(err) });
+      try {
+        playlists = await api.playlists();
+        debug("library:fallback", { count: playlists.length });
+        libraryLoaded = true;
+      } catch (err2) {
+        debug("library:fallback-error", { error: String(err2) });
+        playlists = [];
+        libraryLoaded = false;
+      }
+    }
+  })();
+  try {
+    await libraryLoading;
+  } finally {
+    libraryLoading = null;
   }
 }
 
-async function loadHome() {
+let homeLoaded = false;
+let homeLoading: Promise<void> | null = null;
+
+async function loadHome(force = false) {
+  if (!force && homeLoaded) return;
+  if (homeLoading) {
+    await homeLoading;
+    return;
+  }
+  homeLoading = (async () => {
+    if (!player.cookiePath) {
+      liked = [];
+      recent = [];
+      likedIds = new Set();
+      homeLoaded = true;
+      return;
+    }
+    try {
+      const [songs, state] = await Promise.all([api.liked(), api.getState()]);
+      liked = songs;
+      recent = state.recent ?? [];
+      likedIds = new Set(liked.map((track) => track.id));
+      debug("home:ok", { liked: liked.length, recent: recent.length });
+      homeLoaded = true;
+    } catch (err) {
+      debug("home:error", { error: String(err) });
+      showError(String(err));
+      homeLoaded = false;
+    }
+  })();
   try {
-    const [songs, state] = await Promise.all([api.liked(), api.getState()]);
-    liked = songs;
-    recent = state.recent ?? [];
-    likedIds = new Set(liked.map((track) => track.id));
-    debug("home:ok", { liked: liked.length, recent: recent.length });
-  } catch (err) {
-    debug("home:error", { error: String(err) });
-    showError(String(err));
+    await homeLoading;
+  } finally {
+    homeLoading = null;
   }
 }
 
@@ -3035,7 +3220,8 @@ function syncMediaSession(): void {
         navigator.mediaSession.metadata = null;
       }
     }
-    navigator.mediaSession.playbackState = player.isPlaying ? "playing" : track ? "paused" : "none";
+    const playbackState = player.isPlaying ? "playing" : track ? "paused" : "none";
+    if (navigator.mediaSession.playbackState !== playbackState) navigator.mediaSession.playbackState = playbackState;
   } catch {
     // Media Session es complementario; un runtime limitado no bloquea la reproducción.
   }
@@ -3119,8 +3305,8 @@ async function completeLogin() {
     $<HTMLElement>("#account-label").textContent = "Cuenta conectada";
     closeCookies();
     showToast("Sesión iniciada correctamente", "success");
-    await loadHome();
-    await loadLibrary();
+    await loadHome(true);
+    await loadLibrary(true);
     renderContent();
     debug("login:done");
   } catch (err) {
@@ -3546,7 +3732,7 @@ async function importCookies() {
     $<HTMLElement>("#account-label").textContent = path ? "Cuenta conectada" : "Sin iniciar sesión";
     closeCookies();
     showToast(path ? "Cuenta conectada" : "Cuenta desconectada", "success");
-    if (view === "library") await loadLibrary();
+    if (view === "library") await loadLibrary(true);
     renderContent();
   } catch (err) {
     showError(String(err));
@@ -3802,10 +3988,17 @@ function bindEvents() {
 
   document.querySelectorAll<HTMLButtonElement>(".nav__item").forEach((button) => {
     button.onclick = async () => {
-      view = button.dataset.view as View;
+      const nextView = button.dataset.view as View;
+      if (nextView === view) return;
+      view = nextView;
       updateNav();
-      if (view === "library") await loadLibrary();
-      if (view === "home") await loadHome();
+      if (view === "home") {
+        if (!homeLoaded) showSkeleton("hero", 4);
+        await loadHome();
+      } else if (view === "library") {
+        if (!libraryLoaded) showSkeleton("grid", 6);
+        await loadLibrary();
+      }
       renderContent();
     };
   });
@@ -4224,9 +4417,18 @@ async function start() {
       event.stopPropagation();
     }
   }, true);
-  window.addEventListener("cover-ready", refreshCovers);
+  window.addEventListener("cover-ready", scheduleCoverRefresh);
   if ("ResizeObserver" in window) {
-    const observer = new ResizeObserver(() => {
+    const observedSizes = new WeakMap<Element, string>();
+    const observer = new ResizeObserver((entries) => {
+      let changed = false;
+      for (const entry of entries) {
+        const size = `${entry.contentRect.width}x${entry.contentRect.height}`;
+        if (observedSizes.get(entry.target) === size) continue;
+        observedSizes.set(entry.target, size);
+        changed = true;
+      }
+      if (!changed) return;
       window.clearTimeout(waveResizeTimer);
       waveResizeTimer = window.setTimeout(() => {
         if (npViewOpen && player.current) paintWave($<HTMLElement>("#np-wave"), player.current.id);
