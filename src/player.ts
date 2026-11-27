@@ -4,6 +4,7 @@ import type { ListeningStats, PersistedState, StreamAlternative, StreamCacheEntr
 type Listener = () => void;
 const TRANSITION_STORAGE_KEY = "ytm.transitionPlans.v2";
 const ALIAS_STORAGE_KEY = "ytm.trackAliases.v1";
+const STREAM_CACHE_TTL_SECONDS = 18_000;
 
 function normalizedKey(value: string): string {
   return value.normalize("NFKD").toLowerCase().replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, "");
@@ -149,7 +150,7 @@ export class Player {
     this.cookiesPath = state.cookiesPath ?? null;
     const now = Math.floor(Date.now() / 1000);
     for (const [id, entry] of Object.entries(state.streamCache ?? {})) {
-      if (entry?.url && now - entry.at < 18_000) this.streamCache.set(id, entry);
+      if (entry?.url && now - entry.at < STREAM_CACHE_TTL_SECONDS) this.streamCache.set(id, entry);
     }
     this.applyVolume();
 
@@ -431,7 +432,10 @@ export class Player {
       this.pending.delete(id);
     }
     const cached = this.streamCache.get(id);
-    if (cached) return Promise.resolve(cached.url);
+    if (cached && Math.floor(Date.now() / 1000) - cached.at < STREAM_CACHE_TTL_SECONDS) {
+      return Promise.resolve(cached.url);
+    }
+    if (cached) this.streamCache.delete(id);
     const inFlight = this.pending.get(id);
     if (inFlight) return inFlight;
     const task = api.resolveStream(id)
@@ -716,7 +720,13 @@ export class Player {
     const track = this.queue[index];
     if (!track) return;
     const seq = ++this.playSeq;
-    if (force) this.streamCache.delete(track.id);
+    if (force) {
+      this.streamCache.delete(track.id);
+      this.pending.delete(track.id);
+      this.preloadPending.delete(track.id);
+      this.preloadCache.get(track.id)?.pause();
+      this.preloadCache.delete(track.id);
+    }
     const wasPlaying = !this.audio.paused && !this.audio.ended && Boolean(this.audio.src);
     const fadeMs = this.crossfade;
     let previous: HTMLAudioElement | null = null;

@@ -42,9 +42,10 @@ class FakeAudio {
         this.emit("error");
         return;
       }
-      this.readyState = 1;
+      this.readyState = 3;
       this.duration = 120;
       this.emit("loadedmetadata");
+      this.emit("canplay");
     }, 0);
   }
 
@@ -59,13 +60,13 @@ class FakeAudio {
   }
 }
 
-function loadPlayer() {
+function loadPlayer(api = {}) {
   const storage = new Map();
   const sandbox = {
     exports: {},
     module: { exports: {} },
     require: (id) => {
-      if (id === "./api") return { api: {} };
+      if (id === "./api") return { api };
       throw new Error(`Import inesperado en la prueba: ${id}`);
     },
     Audio: FakeAudio,
@@ -95,8 +96,8 @@ const track = {
   thumbnail: "https://example.invalid/cover.jpg",
 };
 
-function playerWithTrack() {
-  const player = new Player();
+function playerWithTrack(PlayerClass = Player) {
+  const player = new PlayerClass();
   player.queue = [track];
   player.index = 0;
   player.recoverAttempts = 0;
@@ -134,4 +135,39 @@ test("reproducir con un error de media re-resuelve la pista actual", () => {
 
   assert.deepEqual(retry, { index: 0, force: true });
   assert.equal(player.audio.playCalls, 0);
+});
+
+test("una URL de stream caducada se resuelve de nuevo", async () => {
+  let calls = 0;
+  const PlayerWithApi = loadPlayer({
+    resolveStream: async () => {
+      calls += 1;
+      return "https://example.invalid/nuevo";
+    },
+  });
+  const player = playerWithTrack(PlayerWithApi);
+  player.streamCache.set("VIDEO", {
+    url: "https://example.invalid/caducado",
+    at: Math.floor(Date.now() / 1000) - 18_001,
+  });
+
+  const url = await player.resolve("VIDEO");
+
+  assert.equal(url, "https://example.invalid/nuevo");
+  assert.equal(calls, 1);
+});
+
+test("forzar reproducción invalida la precarga anterior", async () => {
+  const player = playerWithTrack();
+  const preload = new FakeAudio();
+  player.preloadCache.set("VIDEO", preload);
+  player.crossfadeMs = 0;
+  player.resolve = async () => "https://example.invalid/audio";
+  player.loadLoudness = async () => undefined;
+  player.analyzeTransition = async () => undefined;
+
+  await player.playAt(0, true);
+
+  assert.equal(player.preloadCache.has("VIDEO"), false);
+  assert.equal(preload.paused, true);
 });
