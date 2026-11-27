@@ -2742,6 +2742,7 @@ function updateLyricButton(active: number) {
 function renderNpLyrics() {
   const body = document.querySelector<HTMLElement>("#np-lyrics");
   if (!body) return;
+  $<HTMLElement>(".np-view__layout").classList.toggle("np-view__layout--solo", !lyricsLoading && !lyricLines.length);
   body.classList.toggle("is-plain", !lyricsSynced && lyricLines.length > 0);
   window.clearTimeout(manualTimer);
   manualOffset = 0;
