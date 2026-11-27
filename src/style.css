@@ -938,13 +938,13 @@ kbd {
 }
 .now-playing__text { min-width: 0; flex: 1; max-width: 140px; }
 .now-playing__title {
-  display: flex; align-items: center; width: 100%; min-height: 44px; padding: 0; text-align: left;
+  display: flex; align-items: center; width: 100%; min-height: 20px; padding: 2px 0; text-align: left;
   font-size: 12px; font-weight: 650; line-height: 1.2; letter-spacing: -.01em; color: var(--text);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .now-playing__title:hover:not(:disabled) { color: var(--accent); text-decoration: underline; }
 .now-playing__artist {
-  display: flex; align-items: center; width: 100%; min-height: 44px; padding: 0; text-align: left;
+  display: flex; align-items: center; width: 100%; min-height: 18px; padding: 0; text-align: left;
   font-size: 10px; line-height: 1.2; color: var(--muted);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
