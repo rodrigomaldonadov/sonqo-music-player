@@ -4,6 +4,9 @@ import type { Track } from "./types";
 const cache = new Map<string, string>();
 const pending = new Map<string, Promise<string>>();
 const imageCache = new Map<string, HTMLImageElement>();
+const FALLBACK_COVER = `data:image/svg+xml,${encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="12" fill="#17171f"/><path d="M25 45V23l20-4v22M25 27l20-4" fill="none" stroke="#f26b5e" stroke-width="4" stroke-linecap="round"/><ellipse cx="20" cy="46" rx="6" ry="4.5" fill="#f26b5e"/><ellipse cx="40" cy="42" rx="6" ry="4.5" fill="#f26b5e"/></svg>',
+)}`;
 
 function candidates(url: string, pixels: number): string[] {
   const normalized = url.startsWith("//") ? `https:${url}` : url;
@@ -70,7 +73,7 @@ function probe(urls: string[]): Promise<string> {
     let index = 0;
     const next = () => {
       if (index >= urls.length) {
-        resolve(urls[0]);
+        resolve("");
         return;
       }
       void loadImage(urls[index]).then((image) => {
@@ -93,18 +96,20 @@ export function getCoverUrl(track: Track, size: number): string {
   const known = cache.get(key);
   if (known) return known;
   const urls = candidates(track.thumbnail, pixels);
+  if (!urls.length) return FALLBACK_COVER;
   if (!pending.has(key)) {
     pending.set(
       key,
       probe(urls).then((url) => {
-        cache.set(key, url);
+        const resolved = url || FALLBACK_COVER;
+        cache.set(key, resolved);
         pending.delete(key);
         window.dispatchEvent(new CustomEvent("cover-ready"));
-        return url;
+        return resolved;
       }),
     );
   }
-  return urls[0];
+  return urls[0] ?? FALLBACK_COVER;
 }
 
 export function isCoverLetterboxed(url: string): boolean {
