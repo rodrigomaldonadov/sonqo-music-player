@@ -222,3 +222,71 @@ test("la selección manual registra la versión elegida", () => {
   assert.equal(events[0].outcome, "selected");
   assert.equal(events[0].replacementId, "ALT");
 });
+
+test("una alternativa única se aplica sin abrir el selector", async () => {
+  const replacement = { ...track, id: "ALT" };
+  const PlayerWithApi = loadPlayer({
+    findAlternatives: async () => [{ track: replacement, url: "https://example.invalid/audio" }],
+  });
+  const player = playerWithTrack(PlayerWithApi);
+  let prompted = false;
+  player.onAlternatives = () => { prompted = true; };
+
+  const result = await player.recoverAlternative(track, 0);
+
+  assert.equal(result, "retry");
+  assert.equal(player.current.id, "ALT");
+  assert.equal(prompted, false);
+});
+
+test("una única edición del mismo álbum se elige automáticamente", async () => {
+  const original = { ...track, album: "Álbum original" };
+  const sameAlbum = { ...track, id: "SAME", album: "Álbum original" };
+  const otherAlbum = { ...track, id: "OTHER", album: "Otra edición" };
+  const PlayerWithApi = loadPlayer({
+    findAlternatives: async () => [
+      { track: otherAlbum, url: "https://example.invalid/other" },
+      { track: sameAlbum, url: "https://example.invalid/same" },
+    ],
+  });
+  const player = playerWithTrack(PlayerWithApi);
+  player.queue = [original];
+
+  const result = await player.recoverAlternative(original, 0);
+
+  assert.equal(result, "retry");
+  assert.equal(player.current.id, "SAME");
+});
+
+test("varias ediciones sin álbum abren el selector", async () => {
+  const alternatives = [
+    { track: { ...track, id: "ONE" }, url: "https://example.invalid/one" },
+    { track: { ...track, id: "TWO" }, url: "https://example.invalid/two" },
+  ];
+  const PlayerWithApi = loadPlayer({ findAlternatives: async () => alternatives });
+  const player = playerWithTrack(PlayerWithApi);
+  let prompt = null;
+  player.onAlternatives = (detail) => { prompt = detail; };
+
+  const result = await player.recoverAlternative(track, 0);
+
+  assert.equal(result, "handled");
+  assert.equal(prompt.alternatives.length, 2);
+  assert.match(player.lastError, /varias versiones/i);
+});
+
+test("una búsqueda cancelada no sustituye la canción", async () => {
+  let finishSearch;
+  const search = new Promise((resolve) => { finishSearch = resolve; });
+  const PlayerWithApi = loadPlayer({ findAlternatives: () => search });
+  const player = playerWithTrack(PlayerWithApi);
+
+  const pending = player.recoverAlternative(track, 0);
+  player.playSeq += 1;
+  finishSearch([{ track: { ...track, id: "ALT" }, url: "https://example.invalid/audio" }]);
+  const result = await pending;
+
+  assert.equal(result, "none");
+  assert.equal(player.current.id, "VIDEO");
+  assert.equal(player.aliases.size, 0);
+});
