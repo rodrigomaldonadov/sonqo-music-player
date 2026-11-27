@@ -135,7 +135,7 @@ function baseState(extra = {}) {
   return { queue: [], currentIndex: -1, volume: 0.8, ...extra };
 }
 
-function loadCovers() {
+function loadCovers(ImageClass) {
   class FakeImage {
     constructor() {
       this.complete = false;
@@ -170,7 +170,7 @@ function loadCovers() {
     exports: {},
     module: { exports: {} },
     require: (id) => { throw new Error(`Import inesperado en portadas: ${id}`); },
-    Image: FakeImage,
+    Image: ImageClass ?? FakeImage,
     CustomEvent: FakeCustomEvent,
     window: { devicePixelRatio: 1, setTimeout, clearTimeout, dispatchEvent: () => true },
     console,
@@ -456,6 +456,70 @@ test("una carga de portada pendiente no repuebla la caché después de borrarla"
   covers.getCoverUrl(track, 64);
   covers.clearCoverCaches();
   await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(JSON.parse(JSON.stringify(covers.getCoverCacheStats())), { images: 0, urls: 0, palettes: 0, pending: 0 });
+});
+
+test("las cargas de portadas se limitan a 4 simultáneas y no repiten una URL en vuelo", async () => {
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const created = [];
+  let active = 0;
+  let maxActive = 0;
+  class GatedImage {
+    constructor() {
+      this.complete = false;
+      this.naturalWidth = 0;
+      this.naturalHeight = 0;
+      this.onload = null;
+      this.onerror = null;
+      this._src = "";
+      created.push(this);
+    }
+
+    set src(value) {
+      this._src = value;
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      this.release = () => {
+        active -= 1;
+        this.complete = true;
+        this.naturalWidth = 640;
+        this.naturalHeight = 640;
+        this.onload?.();
+      };
+    }
+
+    get src() {
+      return this._src;
+    }
+  }
+  const covers = loadCovers(GatedImage);
+  for (let index = 0; index < 10; index += 1) {
+    covers.getCoverUrl({ ...track, id: `T${index}`, thumbnail: `https://example.com/${index}.jpg` }, 64);
+  }
+  covers.getCoverUrl({ ...track, id: "T0", thumbnail: "https://example.com/0.jpg" }, 128);
+  await tick();
+  assert.equal(maxActive, 4);
+  assert.equal(created.length, 4);
+
+  for (let guard = 0; guard < 200; guard += 1) {
+    const next = created.find((image) => image.release && !image.released);
+    if (!next) break;
+    next.released = true;
+    next.release();
+    await tick();
+  }
+  assert.ok(maxActive <= 4);
+  assert.equal(created.length, 10);
+  assert.equal(covers.getCoverCacheStats().urls, 11);
+});
+
+test("las paletas en vuelo de la misma portada comparten una sola carga", async () => {
+  const covers = loadCovers();
+  const first = covers.getPalette("https://example.com/palette.jpg");
+  const second = covers.getPalette("https://example.com/palette.jpg");
+  assert.equal(first, second);
+  assert.ok(await first);
+  covers.clearCoverCaches();
   assert.deepEqual(JSON.parse(JSON.stringify(covers.getCoverCacheStats())), { images: 0, urls: 0, palettes: 0, pending: 0 });
 });
 

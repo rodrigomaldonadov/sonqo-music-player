@@ -26,6 +26,7 @@
       },
       {
         "label": "login",
+        "create": false,
         "title": "Sonqo — Iniciar sesión",
         "url": "https://music.youtube.com",
         "width": 1050,

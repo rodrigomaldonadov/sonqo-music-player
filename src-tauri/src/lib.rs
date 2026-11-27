@@ -17,7 +17,7 @@ use tauri::{
     menu::{Menu, MenuItem},
     Listener,
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, WindowEvent,
+    AppHandle, Emitter, Manager, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_global_shortcut::{
     Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState,
@@ -111,6 +111,7 @@ pub struct PersistedState {
 }
 
 static STATE_LOCK: Mutex<()> = Mutex::new(());
+static LOGIN_WINDOW_LOCK: Mutex<()> = Mutex::new(());
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -606,22 +607,13 @@ async fn account_action(
     action: String,
     video_id: Option<String>,
 ) -> Result<String, String> {
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    let mut window = app.get_webview_window("login");
-    for _ in 0..10 {
-        if window.is_some() {
-            break;
-        }
-        tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_millis(200)))
-            .await
-            .map_err(|e| e.to_string())?;
-        window = app.get_webview_window("login");
-    }
-    let window = window.ok_or_else(|| "La ventana de cuenta no está disponible".to_string())?;
     let video_id = video_id.unwrap_or_default();
     validate_account_input(&action, &video_id)?;
+    let existing = app.get_webview_window("login");
+    // Las playlists al arrancar usan el puente si la ventana no está abierta: así no se carga YouTube Music.
+    if action == "playlists" && existing.is_none() {
+        return Err("La ventana de cuenta no está abierta".to_string());
+    }
     let auth_json = run_bridge_with(&app, &["auth"], true)?;
     let auth = auth_json
         .get("authorization")
@@ -632,6 +624,33 @@ async fn account_action(
     if auth.is_empty() {
         return Err("No hay sesión activa en YouTube Music. Inicia sesión e inténtalo de nuevo".to_string());
     }
+    let created = existing.is_none();
+    let window = match existing {
+        Some(window) => window,
+        None => {
+            let app_for_window = app.clone();
+            tauri::async_runtime::spawn_blocking(move || ensure_login_window(&app_for_window))
+                .await
+                .map_err(|e| e.to_string())??
+        }
+    };
+    let result = run_account_request(window.clone(), action, video_id, auth).await;
+    // Solo se destruye la ventana que esta acción creó; una ventana de login abierta por el usuario se conserva.
+    if created {
+        let _ = window.destroy();
+    }
+    result
+}
+
+async fn run_account_request(
+    window: WebviewWindow,
+    action: String,
+    video_id: String,
+    auth: String,
+) -> Result<String, String> {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
     let action_js = js_string_literal(&action)?;
     let video_js = js_string_literal(&video_id)?;
     let auth_js = js_string_literal(&auth)?;
@@ -648,7 +667,7 @@ async fn account_action(
 window.{key} = '';
 (async () => {{
   try {{
-    for (let attempt = 0; attempt < 50 && typeof ytcfg === 'undefined'; attempt += 1) {{
+    for (let attempt = 0; attempt < 300 && typeof ytcfg === 'undefined'; attempt += 1) {{
       await new Promise((resolve) => setTimeout(resolve, 100));
     }}
     if (typeof ytcfg === 'undefined') throw new Error('ytcfg no disponible');
@@ -724,19 +743,41 @@ window.{key} = '';
     Err("Tiempo de espera agotado al consultar la cuenta".to_string())
 }
 
+/// Devuelve la ventana de inicio de sesión, creándola con la configuración de tauri.conf.json si no existe.
+/// YouTube Music solo se carga cuando hace falta; al destruir la ventana se libera su WebView2.
+fn ensure_login_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+    let _guard = LOGIN_WINDOW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(window) = app.get_webview_window("login") {
+        return Ok(window);
+    }
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "login")
+        .ok_or_else(|| "Falta la configuración de la ventana de inicio de sesión".to_string())?;
+    let builder = WebviewWindowBuilder::from_config(app, config)
+        .map_err(|e| format!("No se pudo preparar la ventana de inicio de sesión: {e}"))?;
+    builder
+        .build()
+        .map_err(|e| format!("No se pudo abrir la ventana de inicio de sesión: {e}"))
+}
+
 #[tauri::command]
 fn close_login(app: AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("login") {
-        window.hide().map_err(|e| e.to_string())?;
+        window.destroy().map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
 #[tauri::command]
-fn open_login(app: AppHandle) -> Result<(), String> {
-    let window = app
-        .get_webview_window("login")
-        .ok_or_else(|| "No se pudo abrir la ventana de inicio de sesión".to_string())?;
+async fn open_login(app: AppHandle) -> Result<(), String> {
+    let app_for_window = app.clone();
+    let window = tauri::async_runtime::spawn_blocking(move || ensure_login_window(&app_for_window))
+        .await
+        .map_err(|e| e.to_string())??;
     window.show().map_err(|e| e.to_string())?;
     window.set_focus().map_err(|e| e.to_string())?;
     Ok(())
@@ -796,7 +837,7 @@ async fn finish_login(app: AppHandle) -> Result<bool, String> {
     let mut state = read_state(&app);
     state.cookies_path = Some(path.to_string_lossy().to_string());
     write_state(&app, &state)?;
-    let _ = window.hide();
+    let _ = window.destroy();
     Ok(true)
 }
 

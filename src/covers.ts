@@ -53,34 +53,60 @@ function isLetterboxed(url: string): boolean {
   return url.includes("sddefault") || url.includes("hqdefault");
 }
 
+const LOAD_CONCURRENCY = 4;
+const loadQueue: Array<() => void> = [];
+const inflightImages = new Map<string, Promise<HTMLImageElement | null>>();
+let activeLoads = 0;
+
+function drainLoadQueue(): void {
+  while (activeLoads < LOAD_CONCURRENCY && loadQueue.length) {
+    activeLoads += 1;
+    loadQueue.shift()?.();
+  }
+}
+
 function loadImage(url: string): Promise<HTMLImageElement | null> {
   const cached = imageCache.get(url);
   if (cached?.complete && cached.naturalWidth > 0) {
     rememberLimited(imageCache, url, cached);
     return Promise.resolve(cached);
   }
+  const running = inflightImages.get(url);
+  if (running) return running;
   const generation = cacheGeneration;
-  return new Promise((resolve) => {
-    const image = new Image();
-    let settled = false;
-    const finish = (result: HTMLImageElement | null) => {
-      if (settled) return;
-      settled = true;
-      window.clearTimeout(timer);
-      image.onload = null;
-      image.onerror = null;
-      resolve(result);
-    };
-    const timer = window.setTimeout(() => finish(null), 6000);
-    image.crossOrigin = "anonymous";
-    image.referrerPolicy = "no-referrer";
-    image.onload = () => {
-      if (generation === cacheGeneration) rememberLimited(imageCache, url, image);
-      finish(image);
-    };
-    image.onerror = () => finish(null);
-    image.src = url;
+  const task: Promise<HTMLImageElement | null> = new Promise((resolve) => {
+    loadQueue.push(() => {
+      const image = new Image();
+      let settled = false;
+      const finish = (result: HTMLImageElement | null) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        image.onload = null;
+        image.onerror = null;
+        if (inflightImages.get(url) === task) inflightImages.delete(url);
+        activeLoads -= 1;
+        drainLoadQueue();
+        resolve(result);
+      };
+      const timer = window.setTimeout(() => finish(null), 6000);
+      if (generation !== cacheGeneration) {
+        finish(null);
+        return;
+      }
+      image.crossOrigin = "anonymous";
+      image.referrerPolicy = "no-referrer";
+      image.onload = () => {
+        if (generation === cacheGeneration) rememberLimited(imageCache, url, image);
+        finish(image);
+      };
+      image.onerror = () => finish(null);
+      image.src = url;
+    });
+    drainLoadQueue();
   });
+  inflightImages.set(url, task);
+  return task;
 }
 
 function probe(urls: string[]): Promise<string> {
@@ -146,6 +172,7 @@ export interface CoverPalette {
 }
 
 const paletteCache = new Map<string, CoverPalette>();
+const palettePending = new Map<string, Promise<CoverPalette>>();
 // Coral original (#ff5a5a y su bright #ff9696) en OKLCH:
 // el aspecto por defecto no cambia respecto a la etapa anterior.
 const FALLBACK: CoverPalette = {
@@ -177,8 +204,10 @@ export function getPalette(url: string): Promise<CoverPalette> {
     rememberLimited(paletteCache, url, cached);
     return Promise.resolve(cached);
   }
+  const running = palettePending.get(url);
+  if (running) return running;
   const generation = cacheGeneration;
-  return loadImage(url).then(async (image) => {
+  const task: Promise<CoverPalette> = loadImage(url).then(async (image) => {
     if (!image) return FALLBACK;
     try {
       const { getColor, getSwatches } = await import("colorthief");
@@ -216,13 +245,19 @@ export function getPalette(url: string): Promise<CoverPalette> {
     } catch {
       return FALLBACK;
     }
+  }).finally(() => {
+    if (palettePending.get(url) === task) palettePending.delete(url);
   });
+  palettePending.set(url, task);
+  return task;
 }
 
 export function clearCoverCaches(): void {
   cacheGeneration += 1;
   cache.clear();
   pending.clear();
+  inflightImages.clear();
+  palettePending.clear();
   imageCache.clear();
   paletteCache.clear();
 }
