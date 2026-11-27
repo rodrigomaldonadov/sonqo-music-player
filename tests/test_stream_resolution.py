@@ -48,6 +48,22 @@ class StreamResolutionTests(unittest.TestCase):
         self.assertEqual(url, "https://example.invalid/videoplayback?token=VALUE")
         self.assertEqual(reason, "")
 
+    @patch("ytm_bridge.shutil.which", return_value="C:\\Program Files\\nodejs\\node.exe")
+    @patch("ytm_bridge.subprocess.run")
+    def test_enables_node_and_official_ejs_component(self, run, which):
+        run.return_value = subprocess.CompletedProcess(
+            [], 0, "https://example.invalid/videoplayback\n", ""
+        )
+
+        _resolve_stream("VIDEO", None, "bestaudio")
+
+        cmd = run.call_args.args[0]
+        which.assert_called_once_with("node")
+        self.assertIn("--js-runtimes", cmd)
+        self.assertIn("node:C:\\Program Files\\nodejs\\node.exe", cmd)
+        self.assertIn("--remote-components", cmd)
+        self.assertIn("ejs:github", cmd)
+
     @patch("ytm_bridge.subprocess.run")
     def test_skips_manifest_and_returns_direct_url(self, run):
         run.return_value = subprocess.CompletedProcess(

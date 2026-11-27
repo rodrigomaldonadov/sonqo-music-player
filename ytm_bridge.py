@@ -23,6 +23,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -158,6 +159,10 @@ def _resolve_stream(video_id, cookies, selector):
     cmd = [sys.executable, "-m", "yt_dlp"]
     if cookies:
         cmd += ["--cookies", cookies]
+    node = shutil.which("node")
+    if node:
+        cmd += ["--js-runtimes", f"node:{node}"]
+    cmd += ["--remote-components", "ejs:github"]
     cmd += [
         "-f", selector,
         "-g", "--no-warnings",
