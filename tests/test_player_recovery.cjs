@@ -192,3 +192,33 @@ test("un alias inválido no altera los alias existentes", () => {
   assert.throws(() => player.importAliases({ BROKEN: { id: 1 } }), /Alias de canción no válido/);
   assert.deepEqual(player.aliases.get("OLD"), track);
 });
+
+test("la recuperación automática registra resultado, candidatos y duración", async () => {
+  const events = [];
+  const replacement = { ...track, id: "ALT" };
+  const PlayerWithApi = loadPlayer({
+    findAlternatives: async () => [{ track: replacement, url: "https://example.invalid/audio" }],
+  });
+  const player = playerWithTrack(PlayerWithApi);
+  player.onAlternativeEvent = (detail) => events.push(detail);
+
+  const result = await player.recoverAlternative(track, 0);
+
+  assert.equal(result, "retry");
+  assert.equal(events.length, 1);
+  assert.equal(events[0].outcome, "auto");
+  assert.equal(events[0].replacementId, "ALT");
+  assert.equal(events[0].candidates, 1);
+  assert.ok(events[0].durationMs >= 0);
+});
+
+test("la selección manual registra la versión elegida", () => {
+  const events = [];
+  const player = playerWithTrack();
+  player.onAlternativeEvent = (detail) => events.push(detail);
+
+  player.useAlternative(track, { track: { ...track, id: "ALT" }, url: "https://example.invalid/audio" });
+
+  assert.equal(events[0].outcome, "selected");
+  assert.equal(events[0].replacementId, "ALT");
+});

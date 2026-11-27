@@ -3464,6 +3464,7 @@ async function start() {
     renderAlternativePrompt();
     openModal("#replacement-modal", $<HTMLButtonElement>("#btn-play"));
   };
+  player.onAlternativeEvent = (detail) => debug("stream:alternative", detail);
   $<HTMLButtonElement>("#replacement-close").onclick = () => {
     closeTopModal();
     alternativePrompt = null;

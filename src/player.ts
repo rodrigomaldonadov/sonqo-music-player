@@ -2,6 +2,8 @@ import { api } from "./api";
 import type { ListeningStats, PersistedState, StreamAlternative, StreamCacheEntry, Track, TransitionPlan } from "./types";
 
 type Listener = () => void;
+type AlternativeOutcome = "auto" | "manual" | "none" | "error" | "selected";
+type AlternativeEvent = { id: string; replacementId?: string; outcome: AlternativeOutcome; candidates: number; durationMs: number };
 const TRANSITION_STORAGE_KEY = "ytm.transitionPlans.v2";
 const ALIAS_STORAGE_KEY = "ytm.trackAliases.v1";
 const STREAM_CACHE_TTL_SECONDS = 18_000;
@@ -107,6 +109,7 @@ export class Player {
   onRecovery: ((detail: { id: string; attempt: number; ok: boolean; at: number }) => void) | null = null;
   onAlternativeSearch: ((track: Track) => void) | null = null;
   onAlternatives: ((detail: { original: Track; alternatives: StreamAlternative[] }) => void) | null = null;
+  onAlternativeEvent: ((detail: AlternativeEvent) => void) | null = null;
   private listeners = new Set<Listener>();
   private trackChangeHandler: ((track: Track) => void) | null = null;
 
@@ -505,16 +508,28 @@ export class Player {
     this.streamCache.set(alternative.track.id, { url: alternative.url, at: Math.floor(Date.now() / 1000) });
     this.error = null;
     this.applyAlternative(original, alternative.track);
+    this.onAlternativeEvent?.({
+      id: original.id,
+      replacementId: alternative.track.id,
+      outcome: "selected",
+      candidates: 0,
+      durationMs: 0,
+    });
   }
 
   private async recoverAlternative(track: Track, seq: number): Promise<"retry" | "handled" | "none"> {
     const aliased = this.aliases.get(track.id);
     if (aliased) {
       this.applyAlternative(track, aliased);
+      this.onAlternativeEvent?.({ id: track.id, replacementId: aliased.id, outcome: "auto", candidates: 0, durationMs: 0 });
       return "retry";
     }
     if (this.alternativePending.has(track.id)) return "none";
     if ((this.alternativeAttempts.get(track.id) ?? 0) >= 2) return "none";
+    const startedAt = Date.now();
+    let outcome: AlternativeOutcome = "none";
+    let candidateCount = 0;
+    let replacementId: string | undefined;
     this.alternativePending.add(track.id);
     this.alternativeAttempts.set(track.id, (this.alternativeAttempts.get(track.id) ?? 0) + 1);
     this.loading = true;
@@ -523,6 +538,7 @@ export class Player {
     this.emit();
     try {
       const alternatives = await api.findAlternatives(track.id, track.title, track.artist, track.duration, track.album ?? null);
+      candidateCount = alternatives.length;
       if (seq !== this.playSeq || this.current?.id !== track.id) return "none";
       if (!alternatives.length) {
         this.error = "No se encontró otra versión reproducible de esta canción.";
@@ -535,20 +551,31 @@ export class Player {
         if (sameAlbum.length === 1) choice = sameAlbum[0];
       }
       if (choice) {
+        outcome = "auto";
+        replacementId = choice.track.id;
         this.streamCache.set(choice.track.id, { url: choice.url, at: Math.floor(Date.now() / 1000) });
         this.applyAlternative(track, choice.track);
         return "retry";
       }
+      outcome = "manual";
       this.error = "Hay varias versiones disponibles. Elige una para continuar.";
       this.onAlternatives?.({ original: track, alternatives });
       return "handled";
     } catch {
+      outcome = "error";
       if (seq === this.playSeq) this.error = "No se pudo buscar otra versión de esta canción.";
       return "handled";
     } finally {
       this.alternativePending.delete(track.id);
       this.loading = false;
       this.emit();
+      this.onAlternativeEvent?.({
+        id: track.id,
+        replacementId,
+        outcome,
+        candidates: candidateCount,
+        durationMs: Date.now() - startedAt,
+      });
     }
   }
 
