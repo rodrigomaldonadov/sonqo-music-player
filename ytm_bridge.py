@@ -148,6 +148,11 @@ def _friendly_stream_error(line):
     return text[:240]
 
 
+def _is_manifest_url(url):
+    normalized = url.lower()
+    return "m3u8" in normalized or "/manifest/" in normalized
+
+
 def _resolve_stream(video_id, cookies, selector):
     cmd = [sys.executable, "-m", "yt_dlp"]
     if cookies:
@@ -162,9 +167,12 @@ def _resolve_stream(video_id, cookies, selector):
         proc = subprocess.run(cmd, capture_output=True, text=True, creationflags=flags, timeout=45)
     except subprocess.TimeoutExpired:
         return "", "yt-dlp agotó el tiempo de espera"
-    url = next((line for line in proc.stdout.splitlines() if line.startswith("http")), "")
+    urls = [line for line in proc.stdout.splitlines() if line.startswith("http")]
+    url = next((candidate for candidate in urls if not _is_manifest_url(candidate)), "")
     if url:
         return url, ""
+    if any(_is_manifest_url(candidate) for candidate in urls):
+        return "", "YouTube solo devolvió un manifiesto HLS/DASH no reproducible en WebView2"
     error_line = next((line for line in proc.stderr.splitlines() if line.startswith("ERROR:")), "")
     if error_line:
         return "", _friendly_stream_error(error_line)

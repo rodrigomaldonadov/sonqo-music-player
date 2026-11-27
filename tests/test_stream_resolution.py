@@ -5,7 +5,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from ytm_bridge import _force_update_ytdlp, _resolve_stream, stream, update_ytdlp
+from ytm_bridge import _force_update_ytdlp, _resolve_stream, _stream_once, stream, update_ytdlp
 
 
 class StreamResolutionTests(unittest.TestCase):
@@ -47,6 +47,48 @@ class StreamResolutionTests(unittest.TestCase):
 
         self.assertEqual(url, "https://example.invalid/videoplayback?token=VALUE")
         self.assertEqual(reason, "")
+
+    @patch("ytm_bridge.subprocess.run")
+    def test_skips_manifest_and_returns_direct_url(self, run):
+        run.return_value = subprocess.CompletedProcess(
+            [],
+            0,
+            "https://example.invalid/manifest/hls_playlist/index.m3u8\n"
+            "https://example.invalid/videoplayback?token=VALUE\n",
+            "",
+        )
+
+        url, reason = _resolve_stream("VIDEO", None, "bestaudio")
+
+        self.assertEqual(url, "https://example.invalid/videoplayback?token=VALUE")
+        self.assertEqual(reason, "")
+
+    @patch("ytm_bridge.subprocess.run")
+    def test_rejects_manifest_without_direct_url(self, run):
+        run.return_value = subprocess.CompletedProcess(
+            [],
+            0,
+            "https://example.invalid/api/manifest/dash/audio\n",
+            "",
+        )
+
+        url, reason = _resolve_stream("VIDEO", None, "bestaudio")
+
+        self.assertEqual(url, "")
+        self.assertIn("WebView2", reason)
+
+    @patch("ytm_bridge._resolve_stream")
+    def test_stream_once_tries_next_format_after_manifest(self, resolve):
+        resolve.side_effect = [
+            ("", "YouTube solo devolvió un manifiesto HLS/DASH no reproducible en WebView2"),
+            ("https://example.invalid/videoplayback", ""),
+        ]
+
+        url, errors = _stream_once("VIDEO", None)
+
+        self.assertEqual(url, "https://example.invalid/videoplayback")
+        self.assertIn("WebView2", errors[0])
+        self.assertEqual(resolve.call_count, 2)
 
     @patch("ytm_bridge._force_update_ytdlp")
     @patch("ytm_bridge.subprocess.run")
