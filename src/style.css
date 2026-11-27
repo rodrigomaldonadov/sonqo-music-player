@@ -1064,6 +1064,7 @@ input[type="range"]::-moz-range-thumb { width: 11px; height: 11px; border: 2px s
 .modal__actions--top { justify-content: stretch; margin: 0 0 var(--s4); }
 .modal__actions--top .btn-primary { width: 100%; }
 .modal--replacement { z-index: 80; }
+.modal--replacement .modal__head .icon-btn { width: 44px; height: 44px; }
 .modal__box--replacement { width: min(560px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow-y: auto; }
 .replacement-list { display: grid; gap: var(--s3); }
 .replacement-option { display: grid; grid-template-columns: 56px minmax(0, 1fr) auto; align-items: center; gap: var(--s3); width: 100%; min-height: 72px; padding: var(--s3); color: var(--text); text-align: left; background: var(--glass); border: 1px solid var(--border); border-radius: var(--radius-md); cursor: pointer; }

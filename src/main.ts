@@ -941,13 +941,13 @@ app.innerHTML = `
     </div>
   </div>
 
-  <div class="modal modal--replacement hidden" id="replacement-modal" role="dialog" aria-modal="true" aria-labelledby="replacement-title">
+  <div class="modal modal--replacement hidden" id="replacement-modal" role="dialog" aria-modal="true" aria-labelledby="replacement-title" aria-describedby="replacement-description">
     <div class="modal__box modal__box--replacement">
       <div class="modal__head">
         <h2 id="replacement-title">Elige una versión disponible</h2>
         <button class="icon-btn" id="replacement-close" aria-label="Cerrar">${icon("X", 15)}</button>
       </div>
-      <p class="modal__text">La publicación original no está disponible. Estas opciones coinciden en título, artistas y duración, y ya tienen audio reproducible.</p>
+      <p class="modal__text" id="replacement-description">La publicación original no está disponible. Estas opciones coinciden en título, artistas y duración, y ya tienen audio reproducible.</p>
       <div class="replacement-list" id="replacement-list"></div>
     </div>
   </div>
