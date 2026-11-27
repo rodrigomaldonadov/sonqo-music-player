@@ -2325,14 +2325,15 @@ async function exportBackup() {
   try {
     const [state, favorites] = await Promise.all([api.getState(), api.liked().catch(() => [])]);
     const payload = {
-      version: 1,
+      version: 2,
       exportedAt: new Date().toISOString(),
       state,
       liked: favorites,
       playlists,
+      aliases: player.exportAliases(),
     };
     await api.backupExport(path, JSON.stringify(payload, null, 2));
-    debug("backup:export", { path, liked: favorites.length, recent: state.recent?.length ?? 0, playlists: playlists.length });
+    debug("backup:export", { path, liked: favorites.length, recent: state.recent?.length ?? 0, playlists: playlists.length, aliases: Object.keys(payload.aliases).length });
     showToast(`Respaldo exportado en ${path}`, "success");
   } catch (err) {
     debug("backup:export-error", { error: String(err) });
@@ -2348,15 +2349,16 @@ async function importBackup() {
   }
   try {
     const raw = await api.backupImport(path);
-    const data = JSON.parse(raw) as { version?: number; state?: PersistedState; liked?: Track[]; playlists?: Playlist[] };
-    if (data.version !== 1 || !data.state || !Array.isArray(data.state.queue)) {
+    const data = JSON.parse(raw) as { version?: number; state?: PersistedState; liked?: Track[]; playlists?: Playlist[]; aliases?: unknown };
+    if ((data.version !== 1 && data.version !== 2) || !data.state || !Array.isArray(data.state.queue)) {
       throw new Error("Formato de respaldo no válido");
     }
+    const aliasCount = data.aliases === undefined ? 0 : player.importAliases(data.aliases);
     await api.saveState(data.state);
     liked = data.liked ?? [];
     likedIds = new Set(liked.map((track) => track.id));
     playlists = data.playlists ?? [];
-    debug("backup:import", { path, liked: liked.length, recent: data.state.recent?.length ?? 0, playlists: playlists.length });
+    debug("backup:import", { path, liked: liked.length, recent: data.state.recent?.length ?? 0, playlists: playlists.length, aliases: aliasCount });
     showToast("Respaldo importado; reiniciando…", "success");
     window.setTimeout(() => window.location.reload(), 600);
   } catch (err) {

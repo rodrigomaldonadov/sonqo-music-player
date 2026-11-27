@@ -171,3 +171,24 @@ test("forzar reproducción invalida la precarga anterior", async () => {
   assert.equal(player.preloadCache.has("VIDEO"), false);
   assert.equal(preload.paused, true);
 });
+
+test("los alias de canciones se exportan e importan", () => {
+  const source = playerWithTrack();
+  source.aliases.set("OLD", track);
+
+  const backup = source.exportAliases();
+  const restored = playerWithTrack();
+  const count = restored.importAliases(backup);
+
+  assert.deepEqual(backup.OLD, track);
+  assert.equal(count, 1);
+  assert.deepEqual(restored.aliases.get("OLD"), track);
+});
+
+test("un alias inválido no altera los alias existentes", () => {
+  const player = playerWithTrack();
+  player.aliases.set("OLD", track);
+
+  assert.throws(() => player.importAliases({ BROKEN: { id: 1 } }), /Alias de canción no válido/);
+  assert.deepEqual(player.aliases.get("OLD"), track);
+});

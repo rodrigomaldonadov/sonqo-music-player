@@ -467,6 +467,24 @@ export class Player {
     }
   }
 
+  exportAliases(): Record<string, Track> {
+    return Object.fromEntries(this.aliases);
+  }
+
+  importAliases(raw: unknown): number {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error("Formato de alias no válido");
+    }
+    const imported = new Map<string, Track>();
+    for (const [originalId, value] of Object.entries(raw)) {
+      if (!isTrack(value)) throw new Error("Alias de canción no válido");
+      imported.set(originalId, value);
+    }
+    for (const [originalId, track] of imported) this.aliases.set(originalId, track);
+    this.saveAliases();
+    return imported.size;
+  }
+
   private applyAlternative(original: Track, replacement: Track) {
     this.aliases.set(original.id, replacement);
     this.saveAliases();
