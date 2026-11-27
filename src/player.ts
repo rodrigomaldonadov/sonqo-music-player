@@ -1,21 +1,57 @@
 import { api } from "./api";
-import type { ListeningStats, PersistedState, StreamAlternative, StreamCacheEntry, Track, TransitionPlan } from "./types";
+import type { ListeningStats, LocalPlaylist, PersistedState, StreamAlternative, StreamCacheEntry, Track, TransitionPlan } from "./types";
 
 type Listener = () => void;
 type AlternativeOutcome = "auto" | "manual" | "none" | "error" | "selected";
 type AlternativeEvent = { id: string; replacementId?: string; outcome: AlternativeOutcome; candidates: number; durationMs: number };
+type MediaCommand = "playpause" | "play" | "pause" | "previoustrack" | "nexttrack";
+type MediaCommandSource = "global" | "session";
+type SinkMediaElement = HTMLMediaElement & {
+  sinkId?: string;
+  setSinkId?: (sinkId: string) => Promise<void>;
+};
 const TRANSITION_STORAGE_KEY = "ytm.transitionPlans.v2";
 const ALIAS_STORAGE_KEY = "ytm.trackAliases.v1";
+const EQ_STORAGE_KEY = "ytm.eqGains.v1";
 const STREAM_CACHE_TTL_SECONDS = 18_000;
+const STREAM_CACHE_LIMIT = 50;
+const ALIAS_CACHE_LIMIT = 500;
+// Debe coincidir con audio_proxy.py:BANDS_HZ.
+export const EQ_BANDS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000] as const;
+const MEDIA_COMMAND_DEDUPE_MS = 350;
+
+function loadEqGains(): number[] {
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(EQ_STORAGE_KEY) ?? "null");
+    const values = Array.isArray(raw) ? raw : raw && typeof raw === "object" && "gains" in raw ? (raw as { gains?: unknown }).gains : null;
+    if (!Array.isArray(values)) return EQ_BANDS.map(() => 0);
+    return EQ_BANDS.map((_, index) => {
+      const value = Number(values[index]);
+      return Number.isFinite(value) ? Math.max(-12, Math.min(12, value)) : 0;
+    });
+  } catch {
+    return EQ_BANDS.map(() => 0);
+  }
+}
 
 function normalizedKey(value: string): string {
   return value.normalize("NFKD").toLowerCase().replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, "");
 }
 
+function trimMap<T>(map: Map<string, T>, limit: number): void {
+  while (map.size > limit) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
 function isTrack(value: unknown): value is Track {
   if (!value || typeof value !== "object") return false;
   const track = value as Partial<Track>;
-  return typeof track.id === "string" && typeof track.title === "string" && typeof track.artist === "string";
+  return typeof track.id === "string" && Boolean(track.id) &&
+    typeof track.title === "string" && typeof track.artist === "string" &&
+    typeof track.duration === "string" && typeof track.thumbnail === "string";
 }
 
 function loadTrackAliases(): Map<string, Track> {
@@ -30,10 +66,35 @@ function loadTrackAliases(): Map<string, Track> {
         : value.thumbnail;
       aliases.set(originalId, { ...value, thumbnail });
     }
+    trimMap(aliases, ALIAS_CACHE_LIMIT);
     return aliases;
   } catch {
     return new Map();
   }
+}
+
+function loadLocalPlaylists(value: unknown): LocalPlaylist[] {
+  if (!Array.isArray(value)) return [];
+  const playlists: LocalPlaylist[] = [];
+  const ids = new Set<string>();
+  for (const item of value) {
+    if (!item || typeof item !== "object") continue;
+    const candidate = item as Partial<LocalPlaylist>;
+    if (typeof candidate.id !== "string" || !candidate.id || ids.has(candidate.id)) continue;
+    if (typeof candidate.title !== "string" || !candidate.title.trim()) continue;
+    const tracks = Array.isArray(candidate.tracks)
+      ? candidate.tracks.filter(isTrack).filter((track, index, all) => all.findIndex((entry) => entry.id === track.id) === index)
+      : [];
+    ids.add(candidate.id);
+    playlists.push({
+      id: candidate.id,
+      title: candidate.title.trim().slice(0, 120),
+      tracks,
+      createdAt: typeof candidate.createdAt === "string" ? candidate.createdAt : undefined,
+      updatedAt: typeof candidate.updatedAt === "string" ? candidate.updatedAt : undefined,
+    });
+  }
+  return playlists;
 }
 
 function isTransitionPlan(value: unknown): value is TransitionPlan {
@@ -86,11 +147,23 @@ export class Player {
   private loading = false;
   private streamCache = new Map<string, StreamCacheEntry>();
   private aliases = loadTrackAliases();
+  private localPlaylists: LocalPlaylist[] = [];
+  private cacheGeneration = 0;
   private alternativePending = new Set<string>();
   private alternativeAttempts = new Map<string, number>();
   private pending = new Map<string, Promise<string>>();
   private preloadCache = new Map<string, HTMLAudioElement>();
   private preloadPending = new Map<string, Promise<void>>();
+  private outputDeviceId = "";
+  private outputDeviceError: string | null = null;
+  private eqEnabled = false;
+  private eqGains = loadEqGains();
+  private eqPending = false;
+  private eqError: string | null = null;
+  private eqUrl: string | null = null;
+  private eqVideoId: string | null = null;
+  private eqRequestId = 0;
+  private mediaCommands = new Map<string, { source: MediaCommandSource; at: number }>();
   private shuffle = false;
   private repeat: "off" | "all" | "one" = "off";
   private endless = true;
@@ -110,6 +183,8 @@ export class Player {
   onAlternativeSearch: ((track: Track) => void) | null = null;
   onAlternatives: ((detail: { original: Track; alternatives: StreamAlternative[] }) => void) | null = null;
   onAlternativeEvent: ((detail: AlternativeEvent) => void) | null = null;
+  onEqFallback: ((message: string) => void) | null = null;
+  onOutputDeviceError: ((message: string) => void) | null = null;
   private listeners = new Set<Listener>();
   private trackChangeHandler: ((track: Track) => void) | null = null;
 
@@ -151,11 +226,12 @@ export class Player {
     this.audio.playbackRate = this.rate;
     this.stats = state.listeningStats ?? { items: {}, weeks: {}, years: {} };
     this.cookiesPath = state.cookiesPath ?? null;
-    const now = Math.floor(Date.now() / 1000);
-    for (const [id, entry] of Object.entries(state.streamCache ?? {})) {
-      if (entry?.url && now - entry.at < STREAM_CACHE_TTL_SECONDS) this.streamCache.set(id, entry);
-    }
+    this.localPlaylists = loadLocalPlaylists(state.localPlaylists);
+    this.outputDeviceId = typeof state.outputDeviceId === "string" ? state.outputDeviceId : "";
+    // Las URLs firmadas solo viven en memoria. También purgamos el campo antiguo al iniciar.
+    this.streamCache.clear();
     this.applyVolume();
+    if (this.outputDeviceId) await this.applyOutputDevice(this.audio);
 
     for (const event of ["timeupdate", "play", "pause", "ended", "error", "loadedmetadata"]) {
       this.audio.addEventListener(event, () => this.emit());
@@ -166,6 +242,7 @@ export class Player {
       if (!this.audio.src) return;
       void this.recoverStream();
     });
+    this.persist();
     this.emit();
   }
 
@@ -190,6 +267,30 @@ export class Player {
   get recentTracks(): Track[] {
     return this.recent;
   }
+  get localPlaylistEntries(): LocalPlaylist[] {
+    return this.localPlaylists.map((playlist) => ({
+      ...playlist,
+      tracks: playlist.tracks.map((track) => ({ ...track })),
+    }));
+  }
+  get selectedOutputDeviceId(): string {
+    return this.outputDeviceId;
+  }
+  get outputError(): string | null {
+    return this.outputDeviceError;
+  }
+  get eqIsEnabled(): boolean {
+    return this.eqEnabled;
+  }
+  get eqIsPending(): boolean {
+    return this.eqPending;
+  }
+  get eqMessage(): string | null {
+    return this.eqError;
+  }
+  get eqValues(): number[] {
+    return [...this.eqGains];
+  }
   get lastError(): string | null {
     return this.error;
   }
@@ -202,6 +303,64 @@ export class Player {
   get repeatMode(): "off" | "all" | "one" {
     return this.repeat;
   }
+
+  private audioElements(): HTMLMediaElement[] {
+    return [...new Set<HTMLMediaElement>([
+      this.audio,
+      ...(this.outgoing ? [this.outgoing] : []),
+      ...this.preloadCache.values(),
+    ])];
+  }
+
+  private async assignSink(element: HTMLMediaElement, sinkId: string): Promise<void> {
+    const media = element as SinkMediaElement;
+    if (!media.setSinkId) {
+      if (sinkId) throw new Error("WebView2 no permite cambiar el dispositivo de salida.");
+      return;
+    }
+    await media.setSinkId(sinkId);
+  }
+
+  private reportOutputError(error: unknown): string {
+    const detail = error instanceof Error ? error.message : String(error);
+    const message = /NotAllowedError|permiso|permission/i.test(detail)
+      ? "Windows no autorizó el cambio de salida. Se conserva el dispositivo actual."
+      : /NotFoundError|no encontr/i.test(detail)
+        ? "El dispositivo de salida ya no está disponible. Se conserva el dispositivo actual."
+        : "No se pudo cambiar la salida de audio. Se conserva el dispositivo actual.";
+    if (this.outputDeviceError !== message) this.onOutputDeviceError?.(message);
+    this.outputDeviceError = message;
+    this.emit();
+    return message;
+  }
+
+  private async applyOutputDevice(element: HTMLMediaElement): Promise<boolean> {
+    try {
+      await this.assignSink(element, this.outputDeviceId);
+      return true;
+    } catch (error) {
+      this.reportOutputError(error);
+      return false;
+    }
+  }
+
+  async setOutputDevice(deviceId: string): Promise<void> {
+    const next = typeof deviceId === "string" ? deviceId : "";
+    if (next === this.outputDeviceId) return;
+    const elements = this.audioElements();
+    const previous = elements.map((element) => (element as SinkMediaElement).sinkId ?? "");
+    try {
+      for (const element of elements) await this.assignSink(element, next);
+    } catch (error) {
+      await Promise.allSettled(elements.map((element, index) => this.assignSink(element, previous[index])));
+      throw new Error(this.reportOutputError(error));
+    }
+    this.outputDeviceId = next;
+    this.outputDeviceError = null;
+    this.persist();
+    this.emit();
+  }
+
   get crossfade(): number {
     if (this.crossfadeMode !== "auto") return this.crossfadeMode;
     return this.currentTransition?.crossfadeMs ?? this.crossfadeMs;
@@ -260,9 +419,10 @@ export class Player {
     if (this.crossfadeMode !== "auto" || this.transitionPlans.has(track.id)) return Promise.resolve();
     const pending = this.pendingTransitions.get(track.id);
     if (pending) return pending;
+    const generation = this.cacheGeneration;
     const task = api.analyzeTransition(track.id)
       .then((plan) => {
-        if (!isTransitionPlan(plan)) return;
+        if (generation !== this.cacheGeneration || !isTransitionPlan(plan)) return;
         this.transitionPlans.set(track.id, plan);
         if (this.transitionPlans.size > 150) {
           const oldest = this.transitionPlans.keys().next().value;
@@ -272,7 +432,7 @@ export class Player {
       })
       .catch(() => undefined)
       .finally(() => {
-        this.pendingTransitions.delete(track.id);
+        if (this.pendingTransitions.get(track.id) === task) this.pendingTransitions.delete(track.id);
         this.emit();
       });
     this.pendingTransitions.set(track.id, task);
@@ -302,7 +462,7 @@ export class Player {
   }
 
   private maybeTransition() {
-    if (!this.crossfade || this.loading || this.transitionArmed) return;
+    if (this.eqEnabled || !this.crossfade || this.loading || this.transitionArmed) return;
     const duration = this.audio.duration;
     if (!Number.isFinite(duration) || duration <= 0) return;
     const lead = Math.max(0.12, this.crossfade / 1000);
@@ -341,6 +501,10 @@ export class Player {
     clone.preload = "auto";
     clone.volume = 0;
     clone.playbackRate = this.rate;
+    if (!await this.applyOutputDevice(clone)) {
+      clone.pause();
+      return null;
+    }
     this.outgoing?.pause();
     this.outgoing = clone;
     clone.load();
@@ -429,6 +593,12 @@ export class Player {
     this.endless = true;
   }
 
+  private setStreamCache(id: string, url: string): void {
+    this.streamCache.delete(id);
+    this.streamCache.set(id, { url, at: Math.floor(Date.now() / 1000) });
+    trimMap(this.streamCache, STREAM_CACHE_LIMIT);
+  }
+
   private resolve(id: string, force = false): Promise<string> {
     if (force) {
       this.streamCache.delete(id);
@@ -436,21 +606,24 @@ export class Player {
     }
     const cached = this.streamCache.get(id);
     if (cached && Math.floor(Date.now() / 1000) - cached.at < STREAM_CACHE_TTL_SECONDS) {
+      this.setStreamCache(id, cached.url);
       return Promise.resolve(cached.url);
     }
     if (cached) this.streamCache.delete(id);
     const inFlight = this.pending.get(id);
     if (inFlight) return inFlight;
+    const generation = this.cacheGeneration;
     const task = api.resolveStream(id)
       .then((url) => {
-        this.streamCache.set(id, { url, at: Math.floor(Date.now() / 1000) });
-        this.persist();
-        this.pending.delete(id);
+        if (generation === this.cacheGeneration) this.setStreamCache(id, url);
         return url;
       })
       .catch((err) => {
-        this.pending.delete(id);
+        if (this.pending.get(id) === task) this.pending.delete(id);
         throw err;
+      })
+      .finally(() => {
+        if (this.pending.get(id) === task) this.pending.delete(id);
       });
     this.pending.set(id, task);
     return task;
@@ -460,6 +633,12 @@ export class Player {
     const message = error instanceof Error ? error.message : String(error);
     return ["no está disponible", "es privado", "exclusivo para miembros", "restricción de edad"]
       .some((marker) => message.includes(marker));
+  }
+
+  private setAlias(originalId: string, track: Track): void {
+    this.aliases.delete(originalId);
+    this.aliases.set(originalId, track);
+    trimMap(this.aliases, ALIAS_CACHE_LIMIT);
   }
 
   private saveAliases() {
@@ -483,13 +662,13 @@ export class Player {
       if (!isTrack(value)) throw new Error("Alias de canción no válido");
       imported.set(originalId, value);
     }
-    for (const [originalId, track] of imported) this.aliases.set(originalId, track);
+    for (const [originalId, track] of imported) this.setAlias(originalId, track);
     this.saveAliases();
     return imported.size;
   }
 
   private applyAlternative(original: Track, replacement: Track) {
-    this.aliases.set(original.id, replacement);
+    this.setAlias(original.id, replacement);
     this.saveAliases();
     this.queue = this.queue.map((track) => track.id === original.id ? replacement : track);
     this.recent = this.recent.map((track) => track.id === original.id ? replacement : track);
@@ -505,7 +684,7 @@ export class Player {
   }
 
   useAlternative(original: Track, alternative: StreamAlternative) {
-    this.streamCache.set(alternative.track.id, { url: alternative.url, at: Math.floor(Date.now() / 1000) });
+    this.setStreamCache(alternative.track.id, alternative.url);
     this.error = null;
     this.applyAlternative(original, alternative.track);
     this.onAlternativeEvent?.({
@@ -527,6 +706,7 @@ export class Player {
     if (this.alternativePending.has(track.id)) return "none";
     if ((this.alternativeAttempts.get(track.id) ?? 0) >= 2) return "none";
     const startedAt = Date.now();
+    const generation = this.cacheGeneration;
     let outcome: AlternativeOutcome = "none";
     let candidateCount = 0;
     let replacementId: string | undefined;
@@ -539,7 +719,7 @@ export class Player {
     try {
       const alternatives = await api.findAlternatives(track.id, track.title, track.artist, track.duration, track.album ?? null);
       candidateCount = alternatives.length;
-      if (seq !== this.playSeq || this.current?.id !== track.id) return "none";
+      if (generation !== this.cacheGeneration || seq !== this.playSeq || this.current?.id !== track.id) return "none";
       if (!alternatives.length) {
         this.error = "No se encontró otra versión reproducible de esta canción.";
         return "handled";
@@ -553,7 +733,7 @@ export class Player {
       if (choice) {
         outcome = "auto";
         replacementId = choice.track.id;
-        this.streamCache.set(choice.track.id, { url: choice.url, at: Math.floor(Date.now() / 1000) });
+        this.setStreamCache(choice.track.id, choice.url);
         this.applyAlternative(track, choice.track);
         return "retry";
       }
@@ -583,6 +763,16 @@ export class Player {
   private async recoverStream() {
     const track = this.current;
     if (!track || this.recovering || this.audio.error?.code === 1) return;
+    if (this.eqEnabled) {
+      const message = "El ecualizador falló. Se desactivó y continúa la reproducción con el stream normal.";
+      await this.stopEqProxy();
+      this.eqEnabled = false;
+      this.eqUrl = null;
+      this.eqVideoId = null;
+      this.eqError = message;
+      this.onEqFallback?.(message);
+      this.emit();
+    }
     if (this.recoverAttempts >= 2) {
       this.error = "No se pudo reproducir este audio. Pulsa «Reintentar».";
       this.emit();
@@ -707,37 +897,48 @@ export class Player {
   }
 
   private preloadTrack(track: Track) {
-    if (!track || this.preloadCache.has(track.id) || this.preloadPending.has(track.id)) return;
+    if (this.eqEnabled || !track || this.preloadCache.has(track.id) || this.preloadPending.has(track.id)) return;
+    const generation = this.cacheGeneration;
     const task = this.resolve(track.id)
-      .then((url) => new Promise<void>((resolve) => {
+      .then(async (url) => {
+        if (generation !== this.cacheGeneration) return;
         const audio = new Audio();
         audio.preload = "auto";
-        let settled = false;
-        let timer = 0;
-        const finish = () => {
-          if (settled) return;
-          settled = true;
-          window.clearTimeout(timer);
-          audio.removeEventListener("canplay", finish);
-          audio.removeEventListener("error", finish);
-          resolve();
-        };
-        timer = window.setTimeout(finish, 5000);
-        audio.addEventListener("canplay", finish, { once: true });
-        audio.addEventListener("error", finish, { once: true });
-        audio.src = url;
-        audio.load();
-        this.preloadCache.set(track.id, audio);
-        if (this.preloadCache.size > 6) {
-          const oldest = this.preloadCache.keys().next().value;
-          if (oldest && oldest !== track.id) {
-            this.preloadCache.get(oldest)?.pause();
-            this.preloadCache.delete(oldest);
+        if (!await this.applyOutputDevice(audio)) return;
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          let timer = 0;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(timer);
+            audio.removeEventListener("canplay", finish);
+            audio.removeEventListener("error", finish);
+            resolve();
+          };
+          timer = window.setTimeout(finish, 5000);
+          audio.addEventListener("canplay", finish, { once: true });
+          audio.addEventListener("error", finish, { once: true });
+          if (generation !== this.cacheGeneration) {
+            finish();
+            return;
           }
-        }
-      }))
+          audio.src = url;
+          audio.load();
+          this.preloadCache.set(track.id, audio);
+          if (this.preloadCache.size > 6) {
+            const oldest = this.preloadCache.keys().next().value;
+            if (oldest && oldest !== track.id) {
+              this.preloadCache.get(oldest)?.pause();
+              this.preloadCache.delete(oldest);
+            }
+          }
+        });
+      })
       .catch(() => undefined)
-      .finally(() => this.preloadPending.delete(track.id));
+      .finally(() => {
+        if (this.preloadPending.get(track.id) === task) this.preloadPending.delete(track.id);
+      });
     this.preloadPending.set(track.id, task);
   }
 
@@ -773,7 +974,7 @@ export class Player {
       this.preloadCache.delete(track.id);
     }
     const wasPlaying = !this.audio.paused && !this.audio.ended && Boolean(this.audio.src);
-    const fadeMs = this.crossfade;
+    const fadeMs = this.eqEnabled ? 0 : this.crossfade;
     let previous: HTMLAudioElement | null = null;
     if (wasPlaying && fadeMs > 0) {
       previous = await this.createOutgoingClone(seq);
@@ -791,6 +992,10 @@ export class Player {
     this.error = null;
     this.loading = true;
     this.loudnessLkfs = null;
+    if (this.eqVideoId !== track.id) {
+      this.eqUrl = null;
+      this.eqVideoId = null;
+    }
     this.applyVolume();
     void this.loadLoudness(track, seq);
     void this.analyzeTransition(track);
@@ -801,7 +1006,7 @@ export class Player {
     try {
       let url: string;
       try {
-        url = await this.resolve(track.id);
+        url = this.eqEnabled ? await this.ensureEqProxy(track, seq) ?? await this.resolve(track.id) : await this.resolve(track.id);
       } catch (error) {
         if (!this.isUnavailableError(error)) throw error;
         const recovery = await this.recoverAlternative(track, seq);
@@ -813,29 +1018,43 @@ export class Player {
         if (recovery === "handled") return;
         throw error;
       }
-      await new Promise<void>((ready) => {
-        const preload = this.preloadCache.get(track.id) ?? new Audio(url);
-        if (!this.preloadCache.has(track.id)) {
-          preload.preload = "auto";
-          preload.src = url;
-          preload.load();
+      let preload = this.eqEnabled ? undefined : this.preloadCache.get(track.id);
+      const temporaryPreload = !preload;
+      if (!preload) {
+        const candidate = new Audio();
+        candidate.preload = "auto";
+        if (await this.applyOutputDevice(candidate)) {
+          candidate.src = url;
+          candidate.load();
+          preload = candidate;
         }
-        if (preload.readyState >= 3) {
-          ready();
-          return;
-        }
-        let timer = 0;
-        const finish = () => {
-          window.clearTimeout(timer);
-          preload.removeEventListener("canplay", finish);
-          preload.removeEventListener("error", finish);
-          ready();
-        };
-        preload.addEventListener("canplay", finish, { once: true });
-        preload.addEventListener("error", finish, { once: true });
-        timer = window.setTimeout(finish, 1200);
-      });
+      }
       if (seq !== this.playSeq) {
+        preload?.pause();
+        previous?.pause();
+        return;
+      }
+      if (preload) {
+        await new Promise<void>((ready) => {
+          if (preload!.readyState >= 3) {
+            ready();
+            return;
+          }
+          let timer = 0;
+          const finish = () => {
+            window.clearTimeout(timer);
+            preload!.removeEventListener("canplay", finish);
+            preload!.removeEventListener("error", finish);
+            ready();
+          };
+          preload.addEventListener("canplay", finish, { once: true });
+          preload.addEventListener("error", finish, { once: true });
+          timer = window.setTimeout(finish, 1200);
+        });
+        if (temporaryPreload) preload.pause();
+      }
+      if (seq !== this.playSeq) {
+        if (temporaryPreload) preload?.pause();
         previous?.pause();
         return;
       }
@@ -876,14 +1095,48 @@ export class Player {
     if (this.index >= 0) void this.playAt(this.index, true);
   }
 
+  play() {
+    if (!this.current) return;
+    if (!this.audio.src || this.audio.error) {
+      void this.playAt(this.index, Boolean(this.audio.error));
+      return;
+    }
+    if (this.audio.paused) void this.audio.play().catch((error) => {
+      this.error = error instanceof Error ? error.message : String(error);
+      this.emit();
+    });
+  }
+
+  pause() {
+    this.audio.pause();
+    this.emit();
+  }
+
   toggle() {
     if (!this.current) return;
     if (!this.audio.src || this.audio.error) {
       void this.playAt(this.index, Boolean(this.audio.error));
       return;
     }
-    if (this.audio.paused) void this.audio.play();
-    else this.audio.pause();
+    if (this.audio.paused) this.play();
+    else this.pause();
+  }
+
+  /** Tauri y Media Session pueden recibir la misma tecla multimedia: solo se ejecuta una vez. */
+  handleMediaCommand(command: MediaCommand, source: MediaCommandSource): boolean {
+    const key = command === "play" || command === "pause" || command === "playpause"
+      ? "play"
+      : command === "previoustrack" ? "previous" : "next";
+    const now = Date.now();
+    const previous = this.mediaCommands.get(key);
+    if (previous && previous.source !== source && now - previous.at < MEDIA_COMMAND_DEDUPE_MS) return false;
+    this.mediaCommands.set(key, { source, at: now });
+    if (command === "playpause") this.toggle();
+    else if (command === "play") this.play();
+    else if (command === "pause") this.pause();
+    else if (command === "previoustrack") this.prev();
+    else this.next();
+    return true;
   }
 
   next(auto = false) {
@@ -948,6 +1201,208 @@ export class Player {
     if (Number.isFinite(this.audio.duration)) this.audio.currentTime = ratio * this.audio.duration;
   }
 
+  seekTo(seconds: number) {
+    if (!Number.isFinite(seconds) || !Number.isFinite(this.audio.duration)) return;
+    this.audio.currentTime = Math.max(0, Math.min(seconds, this.audio.duration));
+  }
+
+  private async stopEqProxy(): Promise<void> {
+    try {
+      await api.stopAudioProxy();
+    } catch {
+      // El estado local se desactiva aunque el proxy ya no responda.
+    }
+  }
+
+  private proxyUrl(value: unknown): string {
+    const url = typeof value === "string"
+      ? value
+      : value && typeof value === "object" && "url" in value ? (value as { url?: unknown }).url : null;
+    if (typeof url !== "string" || !url) throw new Error("El proxy de audio no devolvió una URL.");
+    return url;
+  }
+
+  private clearEqPlayback(): void {
+    this.eqEnabled = false;
+    this.eqUrl = null;
+    this.eqVideoId = null;
+    this.eqPending = false;
+  }
+
+  private async failEq(message: string): Promise<void> {
+    this.eqRequestId += 1;
+    await this.stopEqProxy();
+    this.clearEqPlayback();
+    this.eqError = message;
+    this.onEqFallback?.(message);
+    this.emit();
+  }
+
+  private async reloadCurrentAudio(url: string): Promise<void> {
+    const track = this.current;
+    if (!track) return;
+    const resumeAt = Number.isFinite(this.audio.currentTime) ? this.audio.currentTime : 0;
+    const wasPlaying = !this.audio.paused && !this.audio.ended;
+    const seq = ++this.playSeq;
+    this.outgoing?.pause();
+    this.outgoing = null;
+    this.recovering = true;
+    this.error = null;
+    try {
+      this.audio.pause();
+      this.audio.src = url;
+      this.audio.load();
+      const ready = await this.waitForAudioEvent(this.audio, "loadedmetadata", 1500);
+      if (seq !== this.playSeq || this.current?.id !== track.id) return;
+      if (!ready || this.audio.error) throw new Error("El audio no se pudo cargar.");
+      if (resumeAt > 0 && Number.isFinite(this.audio.duration)) {
+        this.audio.currentTime = Math.min(resumeAt, Math.max(0, this.audio.duration - 0.25));
+      }
+      if (wasPlaying) await this.audio.play();
+    } catch (error) {
+      if (seq === this.playSeq) {
+        this.error = error instanceof Error ? error.message : String(error);
+        this.emit();
+      }
+      throw error;
+    } finally {
+      if (seq === this.playSeq) {
+        this.recovering = false;
+        this.emit();
+      }
+    }
+  }
+
+  private async resumeNormalAfterEq(): Promise<void> {
+    const track = this.current;
+    if (!track || !this.audio.src) return;
+    try {
+      const url = await this.resolve(track.id);
+      await this.reloadCurrentAudio(url);
+    } catch (error) {
+      this.error = error instanceof Error ? error.message : String(error);
+      this.emit();
+    }
+  }
+
+  private async ensureEqProxy(track: Track, seq: number): Promise<string | null> {
+    if (!this.eqEnabled) return null;
+    if (this.eqVideoId === track.id && this.eqUrl) return this.eqUrl;
+    const request = ++this.eqRequestId;
+    this.eqPending = true;
+    this.eqError = null;
+    this.emit();
+    try {
+      const url = this.proxyUrl(await api.startAudioProxy(track.id, this.eqGains));
+      if (request !== this.eqRequestId || seq !== this.playSeq || this.current?.id !== track.id) return null;
+      this.eqUrl = url;
+      this.eqVideoId = track.id;
+      return url;
+    } catch {
+      if (request === this.eqRequestId && seq === this.playSeq) {
+        await this.failEq("No se pudo iniciar el ecualizador. Se desactivó y sigue la reproducción normal.");
+      }
+      return null;
+    } finally {
+      if (request === this.eqRequestId) {
+        this.eqPending = false;
+        this.emit();
+      }
+    }
+  }
+
+  async setEqEnabled(enabled: boolean): Promise<boolean> {
+    if (!enabled) {
+      if (!this.eqEnabled && !this.eqUrl) return true;
+      const wasProxy = Boolean(this.eqUrl && this.audio.src === this.eqUrl);
+      this.eqRequestId += 1;
+      this.eqPending = true;
+      this.emit();
+      await this.stopEqProxy();
+      this.clearEqPlayback();
+      this.eqError = null;
+      this.emit();
+      if (wasProxy) await this.resumeNormalAfterEq();
+      return true;
+    }
+    const track = this.current;
+    if (!track || this.eqPending || this.eqEnabled) return this.eqEnabled;
+    const request = ++this.eqRequestId;
+    this.eqPending = true;
+    this.eqError = null;
+    this.emit();
+    try {
+      const url = this.proxyUrl(await api.startAudioProxy(track.id, this.eqGains));
+      if (request !== this.eqRequestId || this.current?.id !== track.id) {
+        if (request === this.eqRequestId) {
+          await this.stopEqProxy();
+          this.eqPending = false;
+          this.emit();
+        }
+        return false;
+      }
+      for (const audio of this.preloadCache.values()) audio.pause();
+      this.preloadCache.clear();
+      this.preloadPending.clear();
+      this.eqEnabled = true;
+      this.eqUrl = url;
+      this.eqVideoId = track.id;
+      this.eqPending = false;
+      this.emit();
+      if (this.audio.src) await this.reloadCurrentAudio(url);
+      return true;
+    } catch {
+      if (request !== this.eqRequestId) return false;
+      await this.failEq("No se pudo activar el ecualizador. Se desactivó y sigue la reproducción normal.");
+      await this.resumeNormalAfterEq();
+      return false;
+    }
+  }
+
+  async setEqGains(gains: number[]): Promise<boolean> {
+    const next = EQ_BANDS.map((_, index) => {
+      const value = Number(gains[index]);
+      return Number.isFinite(value) ? Math.max(-12, Math.min(12, value)) : 0;
+    });
+    if (next.every((value, index) => value === this.eqGains[index])) return true;
+    this.eqGains = next;
+    try {
+      localStorage.setItem(EQ_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // El EQ sigue funcionando en memoria si el almacenamiento no está disponible.
+    }
+    if (!this.eqEnabled || !this.current) {
+      this.emit();
+      return true;
+    }
+    const track = this.current;
+    const request = ++this.eqRequestId;
+    this.eqPending = true;
+    this.eqError = null;
+    this.emit();
+    try {
+      const url = this.proxyUrl(await api.startAudioProxy(track.id, next));
+      if (request !== this.eqRequestId || this.current?.id !== track.id) {
+        if (request === this.eqRequestId) {
+          this.eqPending = false;
+          this.emit();
+        }
+        return false;
+      }
+      this.eqUrl = url;
+      this.eqVideoId = track.id;
+      this.eqPending = false;
+      this.emit();
+      await this.reloadCurrentAudio(url);
+      return true;
+    } catch {
+      if (request !== this.eqRequestId) return false;
+      await this.failEq("No se pudo aplicar el ecualizador. Se desactivó y sigue la reproducción normal.");
+      await this.resumeNormalAfterEq();
+      return false;
+    }
+  }
+
   private targetVolume(): number {
     if (this.normalizationLufs == null || this.loudnessLkfs == null) return this.volume;
     const gain = Math.min(1, Math.pow(10, (this.normalizationLufs - this.loudnessLkfs) / 20));
@@ -993,9 +1448,125 @@ export class Player {
     this.emit();
   }
 
+  private cleanPlaylistTitle(title: string): string {
+    const clean = title.trim().slice(0, 120);
+    if (!clean) throw new Error("Escribe un nombre para la playlist.");
+    return clean;
+  }
+
+  private assertPlaylistTitleAvailable(title: string, exceptId?: string): void {
+    const duplicate = this.localPlaylists.some((playlist) =>
+      playlist.id !== exceptId && playlist.title.toLocaleLowerCase() === title.toLocaleLowerCase(),
+    );
+    if (duplicate) throw new Error("Ya existe una playlist con ese nombre.");
+  }
+
+  createLocalPlaylist(title: string): LocalPlaylist {
+    const clean = this.cleanPlaylistTitle(title);
+    this.assertPlaylistTitleAvailable(clean);
+    const now = new Date().toISOString();
+    const generated = globalThis.crypto?.randomUUID?.() ?? `local-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const id = generated.startsWith("local-") ? generated : `local-${generated}`;
+    const playlist: LocalPlaylist = { id, title: clean, tracks: [], createdAt: now, updatedAt: now };
+    this.localPlaylists.push(playlist);
+    this.persist();
+    this.emit();
+    return { ...playlist, tracks: [] };
+  }
+
+  renameLocalPlaylist(id: string, title: string): LocalPlaylist {
+    const playlist = this.localPlaylists.find((entry) => entry.id === id);
+    if (!playlist) throw new Error("La playlist ya no existe.");
+    const clean = this.cleanPlaylistTitle(title);
+    this.assertPlaylistTitleAvailable(clean, id);
+    playlist.title = clean;
+    playlist.updatedAt = new Date().toISOString();
+    this.persist();
+    this.emit();
+    return { ...playlist, tracks: playlist.tracks.map((track) => ({ ...track })) };
+  }
+
+  deleteLocalPlaylist(id: string): boolean {
+    const index = this.localPlaylists.findIndex((entry) => entry.id === id);
+    if (index < 0) return false;
+    this.localPlaylists.splice(index, 1);
+    this.persist();
+    this.emit();
+    return true;
+  }
+
+  addToLocalPlaylist(id: string, tracks: Track[]): number {
+    const playlist = this.localPlaylists.find((entry) => entry.id === id);
+    if (!playlist) throw new Error("La playlist ya no existe.");
+    const known = new Set(playlist.tracks.map((track) => track.id));
+    let added = 0;
+    for (const track of tracks) {
+      if (!isTrack(track) || known.has(track.id)) continue;
+      playlist.tracks.push({ ...track });
+      known.add(track.id);
+      added += 1;
+    }
+    if (added) {
+      playlist.updatedAt = new Date().toISOString();
+      this.persist();
+      this.emit();
+    }
+    return added;
+  }
+
+  removeFromLocalPlaylist(id: string, trackId: string): boolean {
+    const playlist = this.localPlaylists.find((entry) => entry.id === id);
+    if (!playlist) return false;
+    const index = playlist.tracks.findIndex((track) => track.id === trackId);
+    if (index < 0) return false;
+    playlist.tracks.splice(index, 1);
+    playlist.updatedAt = new Date().toISOString();
+    this.persist();
+    this.emit();
+    return true;
+  }
+
+  async playLocalPlaylist(id: string, index = 0): Promise<void> {
+    const playlist = this.localPlaylists.find((entry) => entry.id === id);
+    if (!playlist) throw new Error("La playlist ya no existe.");
+    if (!playlist.tracks.length) throw new Error("Añade al menos una canción antes de reproducir la playlist.");
+    await this.playQueue(playlist.tracks.map((track) => ({ ...track })), index);
+  }
+
+  clearHistory(): void {
+    this.recent = [];
+    this.stats = { items: {}, weeks: {}, years: {} };
+    this.lastStatsPersist = 0;
+    this.persist();
+    this.emit();
+  }
+
+  clearCaches(): void {
+    this.cacheGeneration += 1;
+    this.streamCache.clear();
+    this.pending.clear();
+    for (const audio of this.preloadCache.values()) audio.pause();
+    this.preloadCache.clear();
+    this.preloadPending.clear();
+    this.loudnessCache.clear();
+    this.transitionPlans.clear();
+    this.pendingTransitions.clear();
+    this.alternativeAttempts.clear();
+    this.aliases.clear();
+    try {
+      localStorage.removeItem(ALIAS_STORAGE_KEY);
+      localStorage.removeItem(TRANSITION_STORAGE_KEY);
+    } catch {
+      // La limpieza en memoria sigue disponible sin almacenamiento local.
+    }
+    this.persist();
+    this.emit();
+  }
+
   setCookiesPath(path: string | null) {
     this.cookiesPath = path;
     this.persist();
+    this.emit();
   }
 
   /** Sincroniza la cuenta con la ruta real guardada por el backend (sin sobrescribirla). */
@@ -1012,12 +1583,13 @@ export class Player {
       volume: this.volume,
       cookiesPath: this.cookiesPath,
       recent: this.recent,
-      streamCache: Object.fromEntries(this.streamCache),
       playbackRate: this.rate,
       normalizationLufs: this.normalizationLufs,
+      outputDeviceId: this.outputDeviceId,
       crossfadeMode: this.crossfadeMode,
       listeningStats: this.stats,
-    });
+      localPlaylists: this.localPlaylists,
+    }).catch(() => undefined);
   }
 
   addPlay(track: Track) {

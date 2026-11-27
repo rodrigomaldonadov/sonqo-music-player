@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+  <title id="title">Sonqo, variante monocroma</title>
+  <defs>
+    <mask id="wave-cut">
+      <rect width="512" height="512" fill="white"/>
+      <path d="M138 220 C176 158 204 282 242 220 S308 158 346 220" fill="none" stroke="black" stroke-width="26" stroke-linecap="round"/>
+    </mask>
+  </defs>
+  <circle cx="236" cy="220" r="132" fill="none" stroke="white" stroke-width="42" stroke-linecap="round" mask="url(#wave-cut)"/>
+  <path d="M318 306 L318 416" fill="none" stroke="white" stroke-width="42" stroke-linecap="round"/>
+  <circle cx="318" cy="416" r="21" fill="white"/>
+</svg>

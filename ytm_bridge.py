@@ -13,6 +13,7 @@ Comandos:
   resolve_artist <name> [cookies_path] -> JSON {"id": "UC...", "name": "..."}
   resolve_album <video_id> <title> <artist> [cookies_path] -> JSON {"id": "MPRE...", "name": "..."}
   alternatives <video_id> <title> <artist> <duration> <album> [cookies_path] -> JSON array de alternativas reproducibles
+  audio_proxy <video_id> <gains_csv> [cookies_path] -> JSON {"url": "http://127.0.0.1:..."}
   rate <video_id> <like|dislike|remove> [cookies_path] -> JSON {"ok": true}
   update [force]                    -> JSON {"updated": bool, "version": "..."}
   login <cookies_output_path>       -> (legado) abre Chrome y guarda cookies
@@ -155,7 +156,47 @@ def _is_manifest_url(url):
     return "m3u8" in normalized or "/manifest/" in normalized
 
 
+def _frozen_ytdlp_options(cookies):
+    options = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "remote_components": {"ejs:github"},
+    }
+    if cookies:
+        options["cookiefile"] = cookies
+    node = shutil.which("node")
+    if node:
+        options["js_runtimes"] = {"node": {"path": node}}
+    return options
+
+
+def _resolve_stream_frozen(video_id, cookies, selector):
+    from yt_dlp import YoutubeDL
+
+    options = _frozen_ytdlp_options(cookies)
+    options.update({"format": selector, "noplaylist": True})
+    try:
+        with YoutubeDL(options) as downloader:
+            info = downloader.extract_info(
+                "https://www.youtube.com/watch?v=" + video_id,
+                download=False,
+            )
+    except Exception as exc:
+        return "", _friendly_stream_error(str(exc))
+    formats = info.get("requested_formats") or [info]
+    urls = [fmt.get("url") for fmt in formats if isinstance(fmt, dict) and fmt.get("url")]
+    direct = next((url for url in urls if not _is_manifest_url(url)), "")
+    if direct:
+        return direct, ""
+    if any(_is_manifest_url(url) for url in urls):
+        return "", "YouTube solo devolvió un manifiesto HLS/DASH no reproducible en WebView2"
+    return "", "yt-dlp no devolvió una URL"
+
+
 def _resolve_stream(video_id, cookies, selector):
+    if getattr(sys, "frozen", False):
+        return _resolve_stream_frozen(video_id, cookies, selector)
     cmd = [sys.executable, "-m", "yt_dlp"]
     if cookies:
         cmd += ["--cookies", cookies]
@@ -205,6 +246,8 @@ def _version():
 def update_ytdlp(force=False):
     """Actualiza yt-dlp como máximo una vez por semana o una vez por proceso forzado."""
     global _updated_once
+    if getattr(sys, "frozen", False):
+        return {"updated": False, "version": _version(), "error": "yt-dlp se actualiza con Sonqo"}
     now = time.time()
     if not force and os.path.exists(UPDATE_MARKER):
         if now - os.path.getmtime(UPDATE_MARKER) < UPDATE_INTERVAL:
@@ -538,17 +581,34 @@ def liked(cookies):
     if not cookies:
         return []
     # ytmusicapi no acepta cookies Netscape, pero yt-dlp sí y puede leer "LM".
-    cmd = [sys.executable, "-m", "yt_dlp", "--cookies", cookies,
-           "--flat-playlist", "--dump-json", "--playlist-end", "100",
-           "--no-warnings", "https://music.youtube.com/playlist?list=LM"]
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
-    proc = subprocess.run(cmd, capture_output=True, text=True, creationflags=flags)
-    tracks = []
-    for line in proc.stdout.splitlines():
+    if getattr(sys, "frozen", False):
+        from yt_dlp import YoutubeDL
+
+        options = _frozen_ytdlp_options(cookies)
+        options.update({"extract_flat": "in_playlist", "playlistend": 100})
         try:
-            item = json.loads(line)
-        except json.JSONDecodeError:
-            continue
+            with YoutubeDL(options) as downloader:
+                info = downloader.extract_info(
+                    "https://music.youtube.com/playlist?list=LM",
+                    download=False,
+                )
+            items = list(info.get("entries") or [])
+        except Exception:
+            return []
+    else:
+        cmd = [sys.executable, "-m", "yt_dlp", "--cookies", cookies,
+               "--flat-playlist", "--dump-json", "--playlist-end", "100",
+               "--no-warnings", "https://music.youtube.com/playlist?list=LM"]
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+        proc = subprocess.run(cmd, capture_output=True, text=True, creationflags=flags)
+        items = []
+        for line in proc.stdout.splitlines():
+            try:
+                items.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    tracks = []
+    for item in items:
         video_id = item.get("id") or item.get("videoId")
         if not video_id:
             continue
@@ -812,6 +872,9 @@ def main():
     command = sys.argv[1]
     args = sys.argv[2:]
     cookies = next((a for a in args if a.endswith(".txt") and os.path.exists(a)), None)
+    if command == "audio_proxy":
+        import audio_proxy
+        sys.exit(audio_proxy.serve(args[0], args[1], cookies))
     try:
         if command == "search":
             result = search(args[0], cookies)

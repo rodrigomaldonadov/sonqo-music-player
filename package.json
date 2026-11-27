@@ -1,5 +1,6 @@
 {
   "name": "yt-music-player",
+  "description": "Sonqo — Tu música, sin cortes",
   "private": true,
   "version": "0.2.0",
   "type": "module",
@@ -7,17 +8,23 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "test:recovery": "node --test tests/test_player_recovery.cjs",
+    "test:a11y": "node tests/a11y.mjs",
     "tauri": "tauri"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.14.1",
     "@tauri-apps/api": "^2",
     "@tauri-apps/cli": "^2",
+    "axe-core": "^4.14.1",
+    "playwright": "^1.65.1",
     "typescript": "^5.6.0",
     "vite": "^6.0.0"
   },
   "dependencies": {
     "@tailwindcss/forms": "^0.5.11",
     "@tailwindcss/vite": "^4.3.5",
+    "@tauri-apps/plugin-process": "^2.4.0",
+    "@tauri-apps/plugin-updater": "^2.14.1",
     "colorthief": "^3.5.0",
     "lucide": "^1.78.0",
     "preline": "^5.1.0",

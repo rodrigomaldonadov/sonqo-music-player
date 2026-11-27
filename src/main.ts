@@ -1,16 +1,24 @@
 import {
   Blend,
   Captions,
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   createElement,
+  Download,
+  Expand,
   Heart,
   History,
   House,
   Keyboard,
   Library,
   ListMusic,
+  ListPlus,
+  Pencil,
+  ShieldCheck,
+  SlidersHorizontal,
+  Trash2,
   Minimize2,
   Minus,
   Music2,
@@ -36,10 +44,10 @@ import { getCurrentWindow, LogicalSize, PhysicalSize } from "@tauri-apps/api/win
 import { appDataDir } from "@tauri-apps/api/path";
 import { emit, listen } from "@tauri-apps/api/event";
 import { api } from "./api";
-import { getArtworkCandidates, getArtworkUrl, getPalette, getCoverUrl, isCoverLetterboxed } from "./covers";
-import { Player } from "./player";
+import { clearCoverCaches, getArtworkCandidates, getArtworkUrl, getCoverCacheStats, getPalette, getCoverUrl, isCoverLetterboxed } from "./covers";
+import { EQ_BANDS, Player } from "./player";
 import { drawWave } from "./waveform";
-import type { DetailPage, PersistedState, Playlist, StreamAlternative, Track, TrackArtist, View } from "./types";
+import type { DetailPage, LocalPlaylist, PersistedState, Playlist, StreamAlternative, Track, TrackArtist, View } from "./types";
 import "./style.css";
 
 const app = document.querySelector<HTMLDivElement>("#app")!;
@@ -220,23 +228,33 @@ function openArtistPicker(track: Track, anchor: HTMLElement) {
 }
 
 function addBadge(key: string, index: number): string {
-  return `<span class="cover-add" data-add="${key}:${index}" role="button" tabindex="0" aria-label="Añadir a la cola">${icon("Plus", 12)}</span>`;
+  return `<button type="button" class="cover-add" data-add="${key}:${index}" title="Añadir a la cola" aria-label="Añadir a la cola">${icon("Plus", 12)}</button>`;
+}
+
+function trackRowActionsHtml(track: Track, index: number, local = false): string {
+  return `<div class="track-row__actions">
+    <button class="track-row__play" data-play="${index}" title="Reproducir" aria-label="Reproducir ${escapeHtml(track.title)}">${icon("Play", 13)}</button>
+    <button class="track-row__secondary" data-playlist-add="${index}" title="Añadir a una playlist local" aria-label="Añadir ${escapeHtml(track.title)} a una playlist local">${icon("ListPlus", 15)}</button>
+    ${local ? `<button class="track-row__secondary track-row__remove" data-local-remove="${escapeHtml(track.id)}" title="Quitar de esta playlist" aria-label="Quitar ${escapeHtml(track.title)} de esta playlist">${icon("Trash2", 15)}</button>` : ""}
+  </div>`;
 }
 
 function likeBadge(trackId: string): string {
-  return `<span class="cover-like" data-like-id="${escapeHtml(trackId)}" aria-label="Me gusta">${icon("Heart", 12)}</span>`;
+  return `<span class="cover-like" data-like-id="${escapeHtml(trackId)}" role="img" aria-label="Sin Me gusta">${icon("Heart", 12)}</span>`;
 }
 
 function refreshLikeBadges() {
   document.querySelectorAll<HTMLElement>("[data-like-id]").forEach((badge) => {
-    badge.classList.toggle("cover-like--on", likedIds.has(badge.dataset.likeId ?? ""));
+    const isLiked = likedIds.has(badge.dataset.likeId ?? "");
+    badge.classList.toggle("cover-like--on", isLiked);
+    badge.setAttribute("aria-label", isLiked ? "Marcada como Me gusta" : "Sin Me gusta");
   });
   const npLike = document.querySelector<HTMLElement>("#np-view [data-np-action='like']");
   npLike?.classList.toggle("active", likedIds.has(player.current?.id ?? ""));
 }
 
 function refreshCovers() {
-  const all = [...liked, ...recent, ...results, ...player.tracks, ...detailTracks()];
+  const all = [...liked, ...recent, ...results, ...player.tracks, ...detailTracks(), ...player.localPlaylistEntries.flatMap((playlist) => playlist.tracks)];
   document.querySelectorAll<HTMLImageElement>("img[data-cover-id]").forEach((image) => {
     const track = all.find((item) => item.id === image.dataset.coverId);
     if (!track) return;
@@ -281,6 +299,25 @@ let suggestIndex = -1;
 let djSessionActive = false;
 let djSessionBusy = false;
 let djSessionPrevious: { crossfade: "auto" | number; repeat: "off" | "all" | "one" } | null = null;
+let selectedLocalPlaylistId: string | null = null;
+let playlistEditMode: "create" | "rename" = "create";
+let playlistEditId: string | null = null;
+let playlistEditError = "";
+let pendingPlaylistTrack: Track | null = null;
+let playlistPickerOpener: HTMLElement | null = null;
+type PrivacyAction = "history" | "cookies" | "cache" | "diagnostics";
+let privacyBusy: PrivacyAction | null = null;
+let privacyStatus = "";
+let outputDeviceBusy = false;
+let outputDeviceSupported = true;
+let outputDevices: MediaDeviceInfo[] = [];
+let eqDraft = EQ_BANDS.map(() => 0);
+const EQ_PRESETS: Record<string, number[]> = {
+  flat: EQ_BANDS.map(() => 0),
+  voice: [0, -1, -2, 1, 3, 4, 3, 1, 0, -1],
+  bass: [8, 6, 4, 1, 0, 0, 0, 0, 1, 2],
+  treble: [-2, -1, 0, 0, 1, 2, 4, 6, 7, 8],
+};
 const RECENT_QUERIES_KEY = "ytm.recentQueries";
 
 function recentQueries(): string[] {
@@ -314,6 +351,7 @@ let npDragging = false;
 let lastDragSeek = 0;
 let npAnim: Animation | null = null;
 let lastNpTrackId = "";
+let lastMediaSessionTrackId = "";
 let lastLoggedPlayerError = "";
 let waveResizeTimer = 0;
 let detailPage: DetailPage | null = null;
@@ -322,9 +360,9 @@ const detailHistory: DetailPage[] = [];
 let lastStatsTime = 0;
 
 const iconNodes: Record<string, unknown> = {
-  Blend, Captions, ChevronDown, ChevronLeft, ChevronRight, Heart, History, House, Keyboard, Library, ListMusic, Minimize2, Minus, Music2, Pause, Pin, Play, Plus,
-  Repeat, RotateCcw, Search, Shuffle, SkipBack, SkipForward, Square,
-  ThumbsDown, ThumbsUp, Timer, UserRound, Volume2, X,
+  Blend, Captions, Check, ChevronDown, ChevronLeft, ChevronRight, Download, Expand, Heart, History, House, Keyboard, Library, ListMusic, ListPlus, Minimize2, Minus, Music2, Pause, Pencil, Pin, Play, Plus,
+  Repeat, RotateCcw, Search, ShieldCheck, Shuffle, SkipBack, SkipForward, SlidersHorizontal, Square,
+  ThumbsDown, ThumbsUp, Timer, Trash2, UserRound, Volume2, X,
 };
 
 function icon(name: string, size = 16): string {
@@ -491,6 +529,73 @@ function renderDj() {
       : plan
         ? `Mezcla: ${plan.crossfadeMs / 1000} s · cambio a ${formatTime(plan.transitionAt)}${plan.startAt ? ` · entrada a ${formatTime(plan.startAt)}` : ""}`
         : "Mezcla automática: 6 s");
+  renderEq();
+}
+
+function formatFrequency(hz: number): string {
+  return hz >= 1000 ? `${hz / 1000} kHz` : `${hz} Hz`;
+}
+
+function formatGain(value: number): string {
+  return `${value > 0 ? "+" : ""}${value} dB`;
+}
+
+function updateEqControls(): void {
+  EQ_BANDS.forEach((frequency, index) => {
+    const input = $<HTMLInputElement>(`#eq-band-${index}`);
+    const output = $<HTMLOutputElement>(`#eq-value-${index}`);
+    if (document.activeElement !== input || Number(input.value) !== eqDraft[index]) input.value = String(eqDraft[index]);
+    input.setAttribute("aria-valuetext", formatGain(eqDraft[index]));
+    output.textContent = formatGain(eqDraft[index]);
+  });
+  const preset = $<HTMLSelectElement>("#eq-preset");
+  preset.value = Object.entries(EQ_PRESETS).find(([, values]) => values.every((value, index) => value === eqDraft[index]))?.[0] ?? "custom";
+}
+
+function renderEq() {
+  const container = $<HTMLElement>("#eq-bands");
+  if (container.children.length !== EQ_BANDS.length) {
+    container.innerHTML = EQ_BANDS.map((frequency, index) => `
+      <div class="eq-band">
+        <label for="eq-band-${index}">${formatFrequency(frequency)}</label>
+        <input id="eq-band-${index}" type="range" min="-12" max="12" step="1" value="0" orient="vertical" aria-label="${formatFrequency(frequency)}" />
+        <output id="eq-value-${index}" for="eq-band-${index}">0 dB</output>
+      </div>`).join("");
+    EQ_BANDS.forEach((_, index) => {
+      const input = $<HTMLInputElement>(`#eq-band-${index}`);
+      input.oninput = () => {
+        eqDraft[index] = Number(input.value);
+        updateEqControls();
+      };
+      input.onchange = () => void applyEqDraft();
+    });
+  }
+  updateEqControls();
+  const disabled = !player.current || player.eqIsPending;
+  const toggle = $<HTMLButtonElement>("#eq-toggle");
+  toggle.disabled = disabled;
+  toggle.setAttribute("aria-checked", String(player.eqIsEnabled));
+  toggle.classList.toggle("active", player.eqIsEnabled);
+  toggle.setAttribute("aria-busy", String(player.eqIsPending));
+  const label = toggle.querySelector<HTMLElement>("span:last-child");
+  if (label) label.textContent = player.eqIsPending ? "Aplicando…" : player.eqIsEnabled ? "Activado" : "Desactivado";
+  container.querySelectorAll<HTMLInputElement>("input").forEach((input) => { input.disabled = disabled; });
+  $<HTMLSelectElement>("#eq-preset").disabled = disabled;
+  $<HTMLButtonElement>("#eq-reset").disabled = disabled;
+  setText($("#eq-status"), player.eqIsPending
+    ? "Aplicando el ecualizador…"
+    : player.eqMessage
+      ? player.eqMessage
+      : player.eqIsEnabled
+        ? "Ecualizador activo · audio procesado por el proxy local."
+        : "Desactivado · stream normal.");
+  $("#eq-status").classList.toggle("field-status--error", Boolean(player.eqMessage));
+}
+
+async function applyEqDraft() {
+  const ok = await player.setEqGains(eqDraft);
+  if (!ok) eqDraft = player.eqValues;
+  renderEq();
 }
 
 function setLoopPoint(point: "in" | "out") {
@@ -546,7 +651,7 @@ function useCue(index: number, clear = false) {
 
 function djSeedTracks(): Track[] {
   const seen = new Set<string>();
-  return [...liked, ...recent, ...results, ...player.tracks, ...player.recentTracks]
+  return [...liked, ...recent, ...results, ...player.tracks, ...player.recentTracks, ...player.localPlaylistEntries.flatMap((playlist) => playlist.tracks)]
     .filter((track) => {
       if (!track.id || seen.has(track.id) || dislikedIds.has(track.id)) return false;
       seen.add(track.id);
@@ -580,10 +685,10 @@ function renderDjSession() {
   setAttr(button, "aria-pressed", String(djSessionActive));
   setAttr(button, "aria-busy", String(djSessionBusy));
   const label = djSessionBusy ? "Preparando DJ…" : djSessionActive ? "Detener DJ" : "Iniciar DJ";
-  const accessibleLabel = djSessionBusy ? "Preparando DJ" : djSessionActive ? "Detener la mezcla automática" : "Iniciar una mezcla automática";
+  const description = djSessionBusy ? "Preparando la mezcla automática" : djSessionActive ? "Detener la mezcla automática" : "Iniciar una mezcla automática";
   setText($("#dj-start-label"), label);
-  setAttr(button, "aria-label", accessibleLabel);
-  button.title = accessibleLabel;
+  setAttr(button, "aria-label", label);
+  button.title = description;
   const iconBox = button.querySelector<HTMLElement>(".sidebar__dj-icon");
   if (iconBox) iconBox.innerHTML = djSessionBusy
     ? '<span class="spinner spinner--button"></span>'
@@ -645,8 +750,8 @@ app.innerHTML = `
   <div class="app">
     <header class="titlebar" data-tauri-drag-region>
       <div class="titlebar__brand" data-tauri-drag-region>
-        <span class="brand-dot"></span>
-        <span>yt music player</span>
+        <img class="brand-mark" src="/sonqo-mark.svg" alt="" width="18" height="18" />
+        <span class="brand-wordmark">Sonqo</span>
       </div>
       <div class="titlebar__actions">
         <button class="win-btn" id="btn-mini" title="Mini reproductor">${icon("Minimize2", 14)}</button>
@@ -685,6 +790,10 @@ app.innerHTML = `
           <span class="account-icon">${icon("UserRound", 15)}</span>
           <span id="account-label">Sin iniciar sesión</span>
         </button>
+        <button class="sidebar__account" id="privacy-btn">
+          <span class="account-icon">${icon("ShieldCheck", 15)}</span>
+          <span>Privacidad y datos</span>
+        </button>
         <button class="sidebar__account" id="shortcuts-btn">
           <span class="account-icon">${icon("Keyboard", 15)}</span>
           <span>Atajos de teclado</span>
@@ -700,8 +809,8 @@ app.innerHTML = `
         <div class="queue-panel__head">
           <strong>Cola de reproducción</strong>
           <div class="queue-panel__tools">
-            <button class="btn-ghost" id="queue-clear" title="Quitar las canciones pendientes">Limpiar</button>
-            <button class="icon-btn" id="queue-close">${icon("X", 15)}</button>
+            <button class="btn-ghost" id="queue-clear" title="Quitar las canciones pendientes" aria-label="Limpiar canciones pendientes">Limpiar</button>
+            <button class="icon-btn" id="queue-close" title="Cerrar cola" aria-label="Cerrar cola de reproducción">${icon("X", 15)}</button>
           </div>
         </div>
         <div class="queue-panel__list" id="queue-list"></div>
@@ -710,7 +819,7 @@ app.innerHTML = `
       <aside class="lyrics-panel hidden" id="lyrics-panel">
         <div class="queue-panel__head">
           <strong>Letra</strong>
-          <button class="icon-btn" id="lyrics-close">${icon("X", 15)}</button>
+          <button class="icon-btn" id="lyrics-close" title="Cerrar letra" aria-label="Cerrar letra">${icon("X", 15)}</button>
         </div>
         <div class="lyrics-panel__body" id="lyrics-body">
           <p class="lyrics-empty">La letra aparecerá aquí cuando esté disponible.</p>
@@ -719,10 +828,10 @@ app.innerHTML = `
     </div>
 
     <footer class="player">
-      <div class="now-playing" tabindex="0" aria-label="Abrir reproducción completa">
+      <div class="now-playing" role="group" aria-label="Reproducción actual">
         <div class="now-playing__art">
           <img id="np-cover" class="cover now-playing__cover" data-cover-size="56" alt="" />
-          <span class="cover-like" id="np-liked" data-like-id="" aria-label="Me gusta">${icon("Heart", 12)}</span>
+          <span class="cover-like" id="np-liked" data-like-id="" role="img" aria-label="Sin Me gusta">${icon("Heart", 12)}</span>
           <div class="eq" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
         </div>
         <div class="now-playing__text">
@@ -730,6 +839,7 @@ app.innerHTML = `
           <button class="now-playing__artist" id="np-artist" data-artist-picker title="Abrir artista" aria-haspopup="menu" aria-expanded="false" disabled>&nbsp;</button>
         </div>
         <div class="now-playing__actions">
+          <button class="icon-btn" id="np-open" title="Abrir reproducción completa" aria-label="Abrir reproducción completa">${icon("Expand", 15)}</button>
           <button class="icon-btn small" id="btn-dislike" title="No me gusta">${icon("ThumbsDown", 15)}</button>
           <button class="icon-btn small" id="btn-like" title="Me gusta">${icon("ThumbsUp", 15)}</button>
         </div>
@@ -746,6 +856,7 @@ app.innerHTML = `
         </div>
         <div class="progress">
           <span class="progress__time" id="time-current">0:00</span>
+          <label class="sr-only" for="seek">Progreso de reproducción</label>
           <input type="range" id="seek" min="0" max="1000" value="0" />
           <span class="seek-preview" id="seek-preview" hidden></span>
           <span class="progress__time" id="time-total">0:00</span>
@@ -762,6 +873,7 @@ app.innerHTML = `
         </div>
         <div class="volume__slider">
           <span class="volume__icon">${icon("Volume2", 16)}</span>
+          <label class="sr-only" for="volume">Volumen</label>
           <input type="range" id="volume" min="0" max="1" step="0.01" />
         </div>
       </div>
@@ -784,7 +896,7 @@ app.innerHTML = `
             <span class="np-view__greeting">Reproduciendo ahora</span>
             <h1 class="np-view__title" id="np-view-title"></h1>
             <div class="np-view__songline">
-              <button class="np-view__artist" id="np-view-artist" type="button" data-artist-picker aria-haspopup="menu" aria-expanded="false" aria-label="Ir al artista"></button>
+              <button class="np-view__artist" id="np-view-artist" type="button" data-artist-picker aria-haspopup="menu" aria-expanded="false"></button>
               <button class="np-ctrl" data-np-action="like" aria-label="Me gusta">${icon("Heart", 16)}</button>
             </div>
           </div>
@@ -817,7 +929,7 @@ app.innerHTML = `
     <div class="modal__box">
       <div class="modal__head">
         <h2 id="shortcuts-title">Atajos de teclado</h2>
-        <button class="icon-btn" id="shortcuts-close">${icon("X", 15)}</button>
+        <button class="icon-btn" id="shortcuts-close" title="Cerrar atajos" aria-label="Cerrar atajos de teclado">${icon("X", 15)}</button>
       </div>
       <div class="shortcuts-grid">
         <span>Espacio</span><span>Reproducir / pausar</span>
@@ -844,6 +956,16 @@ app.innerHTML = `
         <option value="-14">−14 LUFS</option>
         <option value="-16">−16 LUFS</option>
       </select>
+      <section class="output-settings" aria-labelledby="output-device-label">
+        <div class="output-settings__head">
+          <label class="progress-style" for="output-device" id="output-device-label">Dispositivo de salida</label>
+          <button class="btn-ghost" id="output-authorize" type="button" hidden>Elegir y autorizar…</button>
+        </div>
+        <select class="progress-style" id="output-device" aria-describedby="output-device-status">
+          <option value="">Predeterminado del sistema</option>
+        </select>
+        <p class="field-status" id="output-device-status" role="status" aria-live="polite">Buscando dispositivos…</p>
+      </section>
       <div class="ab-panel">
         <div class="ab-panel__head"><strong>Puntos A-B</strong><span id="ab-track-name">Sin canción</span></div>
         <div class="ab-panel__points">
@@ -867,17 +989,17 @@ app.innerHTML = `
     <div class="modal__box">
       <div class="modal__head">
         <h2 id="stats-title">Resumen de escucha</h2>
-        <button class="icon-btn" id="stats-close">${icon("X", 15)}</button>
+        <button class="icon-btn" id="stats-close" title="Cerrar resumen" aria-label="Cerrar resumen de escucha">${icon("X", 15)}</button>
       </div>
       <div id="stats-body"></div>
     </div>
   </div>
 
   <div class="modal hidden" id="dj-modal" role="dialog" aria-modal="true" aria-labelledby="dj-title">
-    <div class="modal__box">
+    <div class="modal__box modal__box--dj">
       <div class="modal__head">
         <h2 id="dj-title">Controles DJ</h2>
-        <button class="icon-btn" id="dj-close">${icon("X", 15)}</button>
+        <button class="icon-btn" id="dj-close" title="Cerrar controles DJ" aria-label="Cerrar controles DJ">${icon("X", 15)}</button>
       </div>
       <p class="modal__text">Canción: <strong id="dj-track-name">Sin canción</strong></p>
       <p class="modal__text" id="dj-session-status" role="status" aria-live="polite">Inicia la mezcla automática desde el botón DJ de la barra lateral.</p>
@@ -900,17 +1022,37 @@ app.innerHTML = `
         </section>
         <section class="dj-section">
           <h3>Tempo</h3>
+          <label class="sr-only" for="dj-rate">Velocidad de reproducción</label>
           <select class="progress-style" id="dj-rate">
             <option value="0.75">0.75x</option><option value="1">1x</option><option value="1.25">1.25x</option><option value="1.5">1.5x</option><option value="1.75">1.75x</option><option value="2">2x</option>
           </select>
         </section>
         <section class="dj-section">
           <h3>Crossfade</h3>
+          <label class="sr-only" for="dj-crossfade">Duración del crossfade</label>
           <select class="progress-style" id="dj-crossfade"><option value="auto">Automática (analiza canción)</option><option value="0">Desactivado</option><option value="3000">3 s</option><option value="6000">6 s</option><option value="9000">9 s</option></select>
           <p class="modal__text" id="dj-crossfade-status">Mezcla automática: 6 s</p>
         </section>
       </div>
-      <p class="modal__text">El ecualizador real requiere procesamiento de audio y no está disponible con el stream actual.</p>
+      <section class="eq-section" aria-labelledby="eq-heading">
+        <div class="eq-section__head">
+          <div><h3 id="eq-heading">${icon("SlidersHorizontal", 16)} Ecualizador</h3><p class="modal__text">10 bandas · Ajuste de −12 a +12 dB</p></div>
+          <button class="eq-switch" id="eq-toggle" type="button" role="switch" aria-checked="false" disabled><span></span><span>Desactivado</span></button>
+        </div>
+        <div class="eq-toolbar">
+          <label class="progress-style" for="eq-preset">Preajuste</label>
+          <select class="progress-style" id="eq-preset" disabled>
+            <option value="flat">Plano</option>
+            <option value="voice">Voz</option>
+            <option value="bass">Graves</option>
+            <option value="treble">Agudos</option>
+            <option value="custom" hidden>Personalizado</option>
+          </select>
+          <button class="btn-secondary" id="eq-reset" type="button" disabled>${icon("RotateCcw", 15)} Restablecer</button>
+        </div>
+        <div class="eq-bands" id="eq-bands"></div>
+        <p class="field-status" id="eq-status" role="status" aria-live="polite">Desactivado · stream normal.</p>
+      </section>
     </div>
   </div>
 
@@ -918,7 +1060,7 @@ app.innerHTML = `
     <div class="modal__box">
       <div class="modal__head">
         <h2 id="cookies-title">Iniciar sesión</h2>
-        <button class="icon-btn" id="cookies-close">${icon("X", 15)}</button>
+        <button class="icon-btn" id="cookies-close" title="Cerrar sesión" aria-label="Cerrar configuración de sesión">${icon("X", 15)}</button>
       </div>
       <p class="modal__text">
         Inicia sesión con tu cuenta de Google en una ventana integrada en la app (sin abrir
@@ -932,11 +1074,65 @@ app.innerHTML = `
         <span>Inicia sesión en la ventana abierta y vuelve aquí.</span>
         <button class="btn-secondary" id="btn-login-done">Ya inicié sesión</button>
       </div>
+      <label class="sr-only" for="cookies-path">Ruta del archivo de cookies</label>
       <input id="cookies-path" type="text" placeholder="O pega aquí la ruta de cookies.txt" />
       <div class="modal__actions">
         <button class="btn-danger" id="cookies-clear">Desconectar cuenta</button>
         <button class="btn-secondary" id="cookies-save">Guardar ruta</button>
       </div>
+    </div>
+  </div>
+
+  <div class="modal hidden" id="privacy-modal" role="dialog" aria-modal="true" aria-labelledby="privacy-title" aria-describedby="privacy-description">
+    <div class="modal__box">
+      <div class="modal__head">
+        <h2 id="privacy-title">Privacidad y datos</h2>
+        <button class="icon-btn" id="privacy-close" aria-label="Cerrar privacidad y datos">${icon("X", 15)}</button>
+      </div>
+      <p class="modal__text" id="privacy-description">Controla los datos guardados en este dispositivo. Las playlists locales y tus preferencias no se eliminan salvo que indiques lo contrario.</p>
+      <div class="privacy-actions">
+        <button class="btn-danger" id="privacy-history" type="button">${icon("History", 16)} Borrar historial</button>
+        <button class="btn-danger" id="privacy-cookies" type="button">${icon("UserRound", 16)} Borrar cookies</button>
+        <button class="btn-secondary" id="privacy-cache" type="button">${icon("Trash2", 16)} Borrar caché</button>
+      </div>
+      <p class="field-status" id="privacy-status" role="status" aria-live="polite"></p>
+      <div class="diagnostics-export">
+        <label class="progress-style" for="diagnostics-path">Diagnóstico exportable (archivo .txt o .log)</label>
+        <input id="diagnostics-path" class="progress-style" type="text" autocomplete="off" spellcheck="false" aria-describedby="diagnostics-help" />
+        <p class="field-status" id="diagnostics-help">Extensiones permitidas: .txt o .log.</p>
+        <button class="btn-primary" id="diagnostics-export" type="button">${icon("Download", 16)} Exportar diagnóstico</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal hidden" id="playlist-editor-modal" role="dialog" aria-modal="true" aria-labelledby="playlist-editor-title" aria-describedby="playlist-editor-description">
+    <div class="modal__box">
+      <div class="modal__head">
+        <h2 id="playlist-editor-title">Crear playlist local</h2>
+        <button class="icon-btn" id="playlist-editor-close" aria-label="Cerrar editor de playlist">${icon("X", 15)}</button>
+      </div>
+      <form id="playlist-editor-form">
+        <p class="modal__text" id="playlist-editor-description">Usa un nombre fácil de reconocer. Esta playlist se guardará solo en este dispositivo.</p>
+        <label class="progress-style" for="playlist-name">Nombre de la playlist</label>
+        <input id="playlist-name" type="text" maxlength="120" required autocomplete="off" aria-describedby="playlist-editor-error" />
+        <p class="field-error" id="playlist-editor-error" role="alert"></p>
+        <div class="modal__actions">
+          <button class="btn-secondary" id="playlist-editor-cancel" type="button">Cancelar</button>
+          <button class="btn-primary" id="playlist-editor-submit" type="submit">Crear playlist</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="modal hidden" id="playlist-picker-modal" role="dialog" aria-modal="true" aria-labelledby="playlist-picker-title" aria-describedby="playlist-picker-track">
+    <div class="modal__box">
+      <div class="modal__head">
+        <h2 id="playlist-picker-title">Añadir a una playlist local</h2>
+        <button class="icon-btn" id="playlist-picker-close" aria-label="Cerrar selector de playlists">${icon("X", 15)}</button>
+      </div>
+      <p class="modal__text" id="playlist-picker-track"></p>
+      <div class="playlist-picker__list" id="playlist-picker-list"></div>
+      <div class="modal__actions"><button class="btn-primary" id="playlist-picker-create" type="button">${icon("Plus", 16)} Crear nueva playlist</button></div>
     </div>
   </div>
 
@@ -951,11 +1147,6 @@ app.innerHTML = `
     </div>
   </div>
 `;
-
-app.querySelectorAll<HTMLButtonElement>("button").forEach((button) => {
-  const label = button.getAttribute("aria-label") || button.title;
-  if (label) button.setAttribute("aria-label", label);
-});
 
 const $ = <T extends HTMLElement>(selector: string) => app.querySelector<T>(selector)!;
 const content = $<HTMLDivElement>("#content");
@@ -977,16 +1168,16 @@ function carouselHtml(title: string, tracks: Track[], key: string): string {
             ${tracks
               .map(
                 (track, index) => `
-              <button class="home-carousel-card" data-track="${key}:${index}" aria-label="Reproducir ${escapeHtml(track.title)}">
-                <span class="home-carousel-card__art">
+              <article class="home-carousel-card" data-track="${key}:${index}">
+                <div class="home-carousel-card__art">
                   <img ${coverAttrs(track, 180, "home-carousel-card__img")} alt="" loading="lazy" decoding="async" />
                   ${likeBadge(track.id)}
                   ${addBadge(key, index)}
-                  <span class="home-carousel-card__play">${icon("Play", 18)}</span>
-                </span>
+                  <button type="button" class="home-carousel-card__play" data-track-play="${key}:${index}" title="Reproducir" aria-label="Reproducir ${escapeHtml(track.title)}">${icon("Play", 18)}</button>
+                </div>
                 <span class="home-carousel-card__title">${escapeHtml(track.title)}</span>
                 <span class="home-carousel-card__artist">${escapeHtml(track.artist)}</span>
-              </button>`,
+              </article>`,
               )
               .join("")}
           </div>
@@ -1030,7 +1221,7 @@ function artistsHtml(): string {
         ${artists
           .map(
             ([artist, tracks], index) => `
-          <button class="home-artist-card" data-artist="${index}" aria-label="Abrir página de ${escapeHtml(artist)}">
+          <button class="home-artist-card" data-artist="${index}" title="Abrir página de ${escapeHtml(artist)}">
             <img ${coverAttrs(tracks[0], 120)} alt="" loading="lazy" decoding="async" />
             <span class="home-artist-card__name">${escapeHtml(artist)}</span>
             <span class="home-artist-card__meta">${tracks.length} ${tracks.length === 1 ? "canción" : "canciones"}</span>
@@ -1052,7 +1243,7 @@ function mosaicCard(title: string, tracks: Track[], key: string, iconName: strin
     )
     .join("");
   return `
-    <button class="home-mosaic-card ${covers ? "" : "home-mosaic-card--empty"}" data-jump="${key}" aria-label="Ver ${escapeHtml(title)}">
+    <button class="home-mosaic-card ${covers ? "" : "home-mosaic-card--empty"}" data-jump="${key}" title="Ver ${escapeHtml(title)}">
       <span class="home-mosaic-card__collage">${covers}</span>
       ${covers ? "" : `<span class="home-mosaic-card__icon">${icon(iconName, 32)}</span>`}
       <span class="home-mosaic-card__body">
@@ -1071,6 +1262,7 @@ function listFromKey(key?: string): Track[] {
   if (key === "liked") return liked;
   if (key === "recent") return recent;
   if (key === "detail") return detailTracks();
+  if (key === "local") return player.localPlaylistEntries.find((playlist) => playlist.id === selectedLocalPlaylistId)?.tracks ?? [];
   return results;
 }
 
@@ -1106,6 +1298,25 @@ function bindTrackRows(root: ParentNode) {
     });
     const playAll = scope.querySelector<HTMLButtonElement>("[data-playall]");
     if (playAll) playAll.onclick = () => void player.playQueue(list, 0);
+    scope.querySelectorAll<HTMLButtonElement>("[data-playlist-add]").forEach((button) => {
+      button.onclick = () => {
+        const track = list[Number(button.dataset.playlistAdd)];
+        if (track) openPlaylistPicker(track, button);
+      };
+    });
+    if ((scope as HTMLElement).dataset.list === "local") {
+      scope.querySelectorAll<HTMLButtonElement>("[data-local-remove]").forEach((button) => {
+        button.onclick = () => {
+          const id = selectedLocalPlaylistId;
+          const track = list.find((entry) => entry.id === button.dataset.localRemove);
+          if (!id || !track || !window.confirm(`¿Quitar «${track.title}» de esta playlist?`)) return;
+          player.removeFromLocalPlaylist(id, track.id);
+          renderContent();
+          content.querySelector<HTMLElement>("#local-playlist-title")?.focus();
+          showToast("Canción quitada de la playlist", "success");
+        };
+      });
+    }
   }
 }
 
@@ -1536,6 +1747,110 @@ function searchToolbarHtml(): string {
   </div>`;
 }
 
+function openPlaylistEditor(mode: "create" | "rename", playlist?: LocalPlaylist | null, opener?: HTMLElement) {
+  playlistEditMode = mode;
+  playlistEditId = playlist?.id ?? null;
+  playlistEditError = "";
+  setText($("#playlist-editor-title"), mode === "create" ? "Crear playlist local" : "Renombrar playlist");
+  setText($("#playlist-editor-submit"), mode === "create" ? "Crear playlist" : "Guardar nombre");
+  const input = $<HTMLInputElement>("#playlist-name");
+  input.value = playlist?.title ?? "";
+  input.setAttribute("aria-invalid", "false");
+  setText($("#playlist-editor-error"), "");
+  openModal("#playlist-editor-modal", opener ?? $<HTMLButtonElement>("#local-create"));
+  input.focus();
+  input.select();
+}
+
+function closePlaylistEditor() {
+  pendingPlaylistTrack = null;
+  playlistEditError = "";
+  closeTopModal();
+}
+
+async function savePlaylistEditor() {
+  const input = $<HTMLInputElement>("#playlist-name");
+  const error = $<HTMLElement>("#playlist-editor-error");
+  try {
+    const pendingTrack = pendingPlaylistTrack;
+    if (playlistEditMode === "create") {
+      const playlist = player.createLocalPlaylist(input.value);
+      if (pendingTrack) player.addToLocalPlaylist(playlist.id, [pendingTrack]);
+      selectedLocalPlaylistId = playlist.id;
+      view = "library";
+      updateNav();
+    } else if (playlistEditId) {
+      player.renameLocalPlaylist(playlistEditId, input.value);
+    }
+    pendingPlaylistTrack = null;
+    closeTopModal();
+    renderContent();
+    content.querySelector<HTMLElement>("#local-playlist-title")?.focus();
+    showToast(playlistEditMode === "create" ? "Playlist creada" : "Nombre de la playlist actualizado", "success");
+  } catch (err) {
+    playlistEditError = err instanceof Error ? err.message : String(err);
+    input.setAttribute("aria-invalid", "true");
+    error.textContent = playlistEditError;
+    input.focus();
+  }
+}
+
+function renderPlaylistPicker() {
+  const list = $<HTMLElement>("#playlist-picker-list");
+  const playlists = player.localPlaylistEntries;
+  list.innerHTML = playlists.length
+    ? playlists.map((playlist) => {
+        const added = Boolean(pendingPlaylistTrack && playlist.tracks.some((track) => track.id === pendingPlaylistTrack?.id));
+        return `<button class="playlist-picker__item" data-pick-playlist="${escapeHtml(playlist.id)}" ${added ? "disabled" : ""}>
+          <span>${icon("ListMusic", 17)}</span>
+          <span><strong>${escapeHtml(playlist.title)}</strong><small>${playlist.tracks.length} ${playlist.tracks.length === 1 ? "canción" : "canciones"}${added ? " · Ya está añadida" : ""}</small></span>
+          ${added ? icon("Check", 16) : icon("Plus", 16)}
+        </button>`;
+      }).join("")
+    : `<p class="modal__text">Aún no tienes playlists locales. Crea una para añadir esta canción.</p>`;
+  list.querySelectorAll<HTMLButtonElement>("[data-pick-playlist]").forEach((button) => {
+    button.onclick = () => {
+      if (!pendingPlaylistTrack) return;
+      try {
+        const added = player.addToLocalPlaylist(button.dataset.pickPlaylist ?? "", [pendingPlaylistTrack]);
+        pendingPlaylistTrack = null;
+        closeTopModal();
+        showToast(added ? "Canción añadida a la playlist" : "La canción ya estaba en la playlist", added ? "success" : "info");
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), "error");
+      }
+    };
+  });
+}
+
+function openPlaylistPicker(track: Track, opener: HTMLElement) {
+  pendingPlaylistTrack = track;
+  playlistPickerOpener = opener;
+  setText($("#playlist-picker-track"), `${track.title} · ${track.artist}`);
+  renderPlaylistPicker();
+  openModal("#playlist-picker-modal", opener);
+  listFocusTarget();
+}
+
+function listFocusTarget() {
+  $<HTMLElement>("#playlist-picker-list").querySelector<HTMLButtonElement>("button:not([disabled])")?.focus();
+}
+
+function closePlaylistPicker() {
+  pendingPlaylistTrack = null;
+  closeTopModal();
+}
+
+async function playLocalPlaylist(id: string) {
+  try {
+    await player.playLocalPlaylist(id);
+    if (!player.isPlaying) throw new Error(player.lastError ?? "No se pudo iniciar la reproducción.");
+    showToast("Playlist en reproducción", "success");
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : String(error), "error");
+  }
+}
+
 function renderContent() {
   hideSuggestions();
   content.classList.toggle("home-view", view === "home");
@@ -1641,8 +1956,6 @@ function renderContent() {
       let dragging = false;
       let startX = 0;
       let startScroll = 0;
-      let dragged = false;
-      let suppressClick = false;
 
       const playCard = (index: number) => {
         debug("play:carousel", { list: key, index, id: list[index]?.id ?? null });
@@ -1656,10 +1969,9 @@ function renderContent() {
 
       vp.addEventListener("pointerdown", (event) => {
         const target = event.target as HTMLElement;
-        if (event.button !== 0 || target.closest("[data-scroll], [data-add], [data-like-id]")) return;
+        if (event.button !== 0 || target.closest("[data-scroll], [data-add], [data-like-id], [data-track-play]")) return;
         event.preventDefault();
         dragging = true;
-        dragged = false;
         startX = event.clientX;
         startScroll = vp.scrollLeft;
         vp.setPointerCapture(event.pointerId);
@@ -1667,31 +1979,13 @@ function renderContent() {
       });
       vp.addEventListener("pointermove", (event) => {
         if (!dragging) return;
-        const delta = event.clientX - startX;
-        if (Math.abs(delta) > 4) dragged = true;
-        vp.scrollLeft = startScroll - delta;
+        vp.scrollLeft = startScroll - (event.clientX - startX);
       });
-      vp.addEventListener("pointerup", (event) => {
-        if (event.button !== 0) return;
-        suppressClick = true;
-        window.setTimeout(() => { suppressClick = false; }, 0);
-        if (!dragged) {
-          const card = document
-            .elementFromPoint(event.clientX, event.clientY)
-            ?.closest<HTMLElement>("[data-track]");
-          if (card) playCard(Number(card.dataset.track?.split(":")[1]));
-        }
-        endDrag();
-      });
-      vp.addEventListener("pointercancel", () => {
-        dragged = false;
-        endDrag();
-      });
+      vp.addEventListener("pointerup", endDrag);
+      vp.addEventListener("pointercancel", endDrag);
 
-      carousel.querySelectorAll<HTMLButtonElement>("[data-track]").forEach((card) => {
-        card.onclick = (event) => {
-          if (event.button === 0 && !suppressClick) playCard(Number(card.dataset.track?.split(":")[1]));
-        };
+      carousel.querySelectorAll<HTMLButtonElement>("[data-track-play]").forEach((button) => {
+        button.onclick = () => playCard(Number(button.dataset.trackPlay?.split(":")[1]));
       });
       carousel.querySelectorAll<HTMLButtonElement>("[data-scroll]").forEach((arrow) => {
         arrow.onclick = () => {
@@ -1724,6 +2018,7 @@ function renderContent() {
       element.style.animationDelay = `${Math.min(index * 40, 280)}ms`;
     });
     bindTrackRows(content);
+    bindAddButtons();
     return;
   }
   if (view === "detail" && detailPage) {
@@ -1769,7 +2064,7 @@ function renderContent() {
                   <div class="track-row__sub">${artistLinksHtml(track)}${page.kind === "artist" && track.album ? " · " + escapeHtml(track.album) : ""}</div>
                 </div>
                 <div class="track-row__duration">${escapeHtml(track.duration)}</div>
-                <button class="track-row__play" data-play="${index}" title="Reproducir">${icon("Play", 13)}</button>
+                ${trackRowActionsHtml(track, index)}
               </div>`).join("")}
           </div>` : `<div class="empty empty--inline"><p>No hay canciones disponibles en esta sección.</p></div>`}
         </section>
@@ -1825,7 +2120,7 @@ function renderContent() {
                   <div class="track-row__sub">${artistLinksHtml(track)}${track.album ? " · " + escapeHtml(track.album) : ""}</div>
                 </div>
                 <div class="track-row__duration">${escapeHtml(track.duration)}</div>
-                <button class="track-row__play" data-play="${index}" title="Reproducir">${icon("Play", 13)}</button>
+                ${trackRowActionsHtml(track, index)}
               </div>`).join("")}</div>`
           : `<div class="empty"><h1>Sin resultados</h1><p>Prueba con otro texto o desactiva «Solo favoritas».</p></div>`;
       } else if (searchFilter === "albums" || searchFilter === "artists") {
@@ -1834,7 +2129,7 @@ function renderContent() {
         body = groups.length
           ? `<div class="section-head"><h1>${searchFilter === "albums" ? "Álbumes" : "Artistas"}</h1><span>${groups.length}</span></div>
             <div class="home-artists__grid">${groups.map(([name, tracks], index) => `
-              <button class="home-artist-card" data-group="${index}" aria-label="Abrir página de ${escapeHtml(name)}">
+              <button class="home-artist-card" data-group="${index}" title="Abrir página de ${escapeHtml(name)}">
                 <img ${coverAttrs(tracks[0], 120)} alt="" loading="lazy" decoding="async" />
                 <span class="home-artist-card__name">${escapeHtml(name)}</span>
                 <span class="home-artist-card__meta">${tracks.length} ${tracks.length === 1 ? "canción" : "canciones"}</span>
@@ -1901,39 +2196,137 @@ function renderContent() {
     });
     bindTrackRows(content);
   } else {
-    if (!player.cookiePath) {
+    const localPlaylists = player.localPlaylistEntries;
+    const selected = localPlaylists.find((playlist) => playlist.id === selectedLocalPlaylistId) ?? null;
+    if (selectedLocalPlaylistId && !selected) selectedLocalPlaylistId = null;
+    if (selected) {
+      const currentAdded = Boolean(player.current && selected.tracks.some((track) => track.id === player.current?.id));
       content.innerHTML = `
-        <div class="empty">
-          <div class="empty__mark">${icon("UserRound", 42)}</div>
-          <h1>Biblioteca</h1>
-          <p>Configura las cookies de tu cuenta para ver tus playlists.</p>
-          <button class="btn-primary" id="library-cookies">Configurar cookies</button>
+        <div class="local-playlist-view">
+          <button class="detail-back" id="local-back" type="button">${icon("ChevronLeft", 16)} Biblioteca</button>
+          <header class="local-playlist-head">
+            <div>
+              <span class="detail-header__kind">Playlist local</span>
+              <h1 id="local-playlist-title" tabindex="-1">${escapeHtml(selected.title)}</h1>
+              <p class="modal__text">${selected.tracks.length} ${selected.tracks.length === 1 ? "canción" : "canciones"} · Guardada en este dispositivo</p>
+            </div>
+            <div class="local-playlist-head__actions">
+              <button class="btn-primary" id="local-play-all" ${selected.tracks.length ? "" : "disabled"}>${icon("Play", 16)} Reproducir</button>
+              <button class="btn-secondary" id="local-rename">${icon("Pencil", 15)} Renombrar</button>
+              <button class="btn-danger" id="local-delete">${icon("Trash2", 15)} Eliminar</button>
+            </div>
+          </header>
+          <div class="local-playlist-tools">
+            <button class="btn-secondary" id="local-add-current" ${!player.current || currentAdded ? "disabled" : ""}>${icon("Plus", 15)} ${currentAdded ? "Canción actual añadida" : "Añadir canción actual"}</button>
+          </div>
+          ${selected.tracks.length ? `<div class="track-list" data-list="local">
+            ${selected.tracks.map((track, index) => `
+              <div class="track-row" data-index="${index}">
+                <div class="track-row__art"><img ${coverAttrs(track, 52)} alt="" loading="lazy" />${likeBadge(track.id)}${addBadge("local", index)}</div>
+                <div class="track-row__main">
+                  <div class="track-row__title">${escapeHtml(track.title)}</div>
+                  <div class="track-row__sub">${artistLinksHtml(track)}${track.album ? " · " + escapeHtml(track.album) : ""}</div>
+                </div>
+                <div class="track-row__duration">${escapeHtml(track.duration)}</div>
+                ${trackRowActionsHtml(track, index, true)}
+              </div>`).join("")}
+          </div>` : `<div class="empty empty--inline"><div class="empty__mark">${icon("ListMusic", 40)}</div><h2>Esta playlist está vacía</h2><p>Añade la canción actual o usa el botón de playlist junto a cualquier canción.</p><button class="btn-primary" id="local-find">Buscar canciones</button></div>`}
         </div>`;
-      $<HTMLButtonElement>("#library-cookies").onclick = openCookies;
+      $<HTMLButtonElement>("#local-back").onclick = () => {
+        selectedLocalPlaylistId = null;
+        renderContent();
+        $<HTMLButtonElement>("#local-create").focus();
+      };
+      $<HTMLButtonElement>("#local-play-all").onclick = () => void playLocalPlaylist(selected.id);
+      $<HTMLButtonElement>("#local-rename").onclick = () => openPlaylistEditor("rename", selected);
+      $<HTMLButtonElement>("#local-delete").onclick = () => {
+        if (!window.confirm(`¿Eliminar la playlist «${selected.title}»? Esta acción no se puede deshacer.`)) return;
+        player.deleteLocalPlaylist(selected.id);
+        selectedLocalPlaylistId = null;
+        renderContent();
+        $<HTMLButtonElement>("#local-create").focus();
+        showToast("Playlist eliminada", "success");
+      };
+      $<HTMLButtonElement>("#local-add-current").onclick = () => {
+        if (!player.current) return;
+        const added = player.addToLocalPlaylist(selected.id, [player.current]);
+        renderContent();
+        content.querySelector<HTMLElement>("#local-playlist-title")?.focus();
+        showToast(added ? "Canción añadida a la playlist" : "La canción ya estaba en la playlist", added ? "success" : "info");
+      };
+      content.querySelector<HTMLButtonElement>("#local-find")?.addEventListener("click", () => {
+        view = "search";
+        updateNav();
+        renderContent();
+        searchInput.focus();
+      });
+      bindTrackRows(content);
+      bindAddButtons();
       return;
     }
-    if (!playlists.length) {
-      content.innerHTML = `
-        <div class="empty">
-          <h1>Biblioteca</h1>
-          <p>No se encontraron playlists en esta cuenta.</p>
-        </div>`;
-      return;
-    }
+
     content.innerHTML = `
-      <div class="section-head"><h1>Tu biblioteca</h1><span>${playlists.length} playlists</span></div>
-      <div class="playlist-grid">
-        ${playlists
-          .map(
-            (pl, i) => `
-          <button class="playlist-card" data-pl="${i}">
+      <div class="section-head"><h1>Tu biblioteca</h1><span>${localPlaylists.length} ${localPlaylists.length === 1 ? "playlist local" : "playlists locales"}</span></div>
+      <section class="library-section" aria-labelledby="local-playlists-title">
+        <div class="library-section__head">
+          <div><h2 id="local-playlists-title">Playlists locales</h2><p class="modal__text">Organiza tu música sin iniciar sesión. Se guardan solo en este dispositivo.</p></div>
+          <button class="btn-primary" id="local-create">${icon("Plus", 16)} Crear playlist</button>
+        </div>
+        ${localPlaylists.length ? `<div class="playlist-grid">
+          ${localPlaylists.map((playlist) => `
+            <article class="playlist-card playlist-card--local">
+              <button class="playlist-card__open" data-local-open="${escapeHtml(playlist.id)}" aria-label="${escapeHtml(playlist.title)}. ${playlist.tracks.length} ${playlist.tracks.length === 1 ? "canción" : "canciones"}. Abrir playlist">
+                <span class="playlist-card__icon">${icon("ListMusic", 24)}</span>
+                <span class="playlist-card__title">${escapeHtml(playlist.title)}</span>
+                <span class="playlist-card__count">${playlist.tracks.length} ${playlist.tracks.length === 1 ? "canción" : "canciones"}</span>
+              </button>
+              <div class="playlist-card__actions">
+                <button class="icon-btn" data-local-play="${escapeHtml(playlist.id)}" title="Reproducir ${escapeHtml(playlist.title)}" aria-label="Reproducir la playlist ${escapeHtml(playlist.title)}" ${playlist.tracks.length ? "" : "disabled"}>${icon("Play", 15)}</button>
+                <button class="icon-btn" data-local-rename="${escapeHtml(playlist.id)}" title="Renombrar ${escapeHtml(playlist.title)}" aria-label="Renombrar la playlist ${escapeHtml(playlist.title)}">${icon("Pencil", 15)}</button>
+                <button class="icon-btn icon-btn--danger" data-local-delete="${escapeHtml(playlist.id)}" title="Eliminar ${escapeHtml(playlist.title)}" aria-label="Eliminar la playlist ${escapeHtml(playlist.title)}">${icon("Trash2", 15)}</button>
+              </div>
+            </article>`).join("")}
+        </div>` : `<div class="library-empty"><p>Aún no tienes playlists locales.</p><button class="btn-secondary" id="local-create-empty">Crear la primera playlist</button></div>`}
+      </section>
+      <section class="library-section" aria-labelledby="account-playlists-title">
+        <div class="library-section__head"><div><h2 id="account-playlists-title">Playlists de tu cuenta</h2><p class="modal__text">${player.cookiePath ? "Sincronizadas con tu sesión de YouTube Music." : "Inicia sesión para ver las playlists de tu cuenta."}</p></div></div>
+        ${!player.cookiePath ? `<div class="library-empty"><button class="btn-secondary" id="library-cookies">Configurar cookies</button></div>` : playlists.length ? `<div class="playlist-grid">
+          ${playlists.map((pl, i) => `<button class="playlist-card" data-pl="${i}">
             <span class="playlist-card__icon">${icon("Music2", 24)}</span>
             <span class="playlist-card__title">${escapeHtml(pl.title)}</span>
             <span class="playlist-card__count">${pl.count} canciones</span>
-          </button>`,
-          )
-          .join("")}
-      </div>`;
+          </button>`).join("")}
+        </div>` : `<div class="library-empty"><p>No se encontraron playlists en esta cuenta.</p></div>`}
+      </section>`;
+    $<HTMLButtonElement>("#local-create").onclick = () => openPlaylistEditor("create");
+    content.querySelector<HTMLButtonElement>("#local-create-empty")?.addEventListener("click", () => openPlaylistEditor("create", null, content.querySelector<HTMLButtonElement>("#local-create-empty") ?? undefined));
+    content.querySelector<HTMLButtonElement>("#library-cookies")?.addEventListener("click", openCookies);
+    content.querySelectorAll<HTMLButtonElement>("[data-local-open]").forEach((button) => {
+      button.onclick = () => {
+        selectedLocalPlaylistId = button.dataset.localOpen ?? null;
+        renderContent();
+        content.querySelector<HTMLElement>("#local-playlist-title")?.focus();
+      };
+    });
+    content.querySelectorAll<HTMLButtonElement>("[data-local-play]").forEach((button) => {
+      button.onclick = () => void playLocalPlaylist(button.dataset.localPlay ?? "");
+    });
+    content.querySelectorAll<HTMLButtonElement>("[data-local-rename]").forEach((button) => {
+      button.onclick = () => {
+        const playlist = localPlaylists.find((entry) => entry.id === button.dataset.localRename);
+        if (playlist) openPlaylistEditor("rename", playlist, button);
+      };
+    });
+    content.querySelectorAll<HTMLButtonElement>("[data-local-delete]").forEach((button) => {
+      button.onclick = () => {
+        const playlist = localPlaylists.find((entry) => entry.id === button.dataset.localDelete);
+        if (!playlist || !window.confirm(`¿Eliminar la playlist «${playlist.title}»? Esta acción no se puede deshacer.`)) return;
+        player.deleteLocalPlaylist(playlist.id);
+        renderContent();
+        $<HTMLButtonElement>("#local-create").focus();
+        showToast("Playlist eliminada", "success");
+      };
+    });
     content.querySelectorAll<HTMLButtonElement>("[data-pl]").forEach((button) => {
       button.onclick = async () => {
         const pl = playlists[Number(button.dataset.pl)];
@@ -2044,15 +2437,17 @@ function renderTrackInfo(rebuildQueue: boolean) {
   likedBadge.classList.toggle("cover-like--on", Boolean(track && likedIds.has(track.id)));
   const titleLink = $<HTMLButtonElement>("#np-title");
   const artistLink = $<HTMLButtonElement>("#np-artist");
-  setText(titleLink, track?.title ?? "Nada en reproducción");
-  setText(artistLink, track?.artist ?? "\u00a0");
+  const titleText = track?.title ?? "Nada en reproducción";
+  const artistText = track?.artist ?? "—";
+  setText(titleLink, titleText);
+  setText(artistLink, artistText);
   const artists = trackArtists(track);
   titleLink.disabled = !track;
   artistLink.disabled = !artists.length;
   titleLink.title = track ? `Abrir álbum ${track.album ?? track.title}` : "Álbum no disponible";
   artistLink.title = artists.length > 1 ? "Elegir artista" : artists.length === 1 ? `Abrir página de ${artists[0].name}` : "Artista no disponible";
-  setAttr(titleLink, "aria-label", titleLink.title);
-  setAttr(artistLink, "aria-label", artistLink.title);
+  setAttr(titleLink, "aria-label", track ? `${titleText}. Abrir álbum: ${track.album ?? track.title}` : titleText);
+  setAttr(artistLink, "aria-label", `${artistText}. ${artists.length > 1 ? "Elegir artista" : artists.length === 1 ? `Abrir página de ${artists[0].name}` : "Artista no disponible"}`);
   const app = document.querySelector<HTMLElement>(".app");
   if (app) setVar(app, "--now-cover", track ? `url("${track.thumbnail.replace(/"/g, "%22")}")` : "none");
   if (rebuildQueue) {
@@ -2211,6 +2606,7 @@ function renderPlayer() {
   lastLoggedPlayerError = playerError ?? "";
   updateLyricsHighlight();
   refreshLikeBadges();
+  syncMediaSession();
 }
 
 function showError(message: string) {
@@ -2324,10 +2720,11 @@ async function exportBackup() {
   }
   try {
     const [state, favorites] = await Promise.all([api.getState(), api.liked().catch(() => [])]);
+    const { streamCache: _signedStreams, ...safeState } = state;
     const payload = {
       version: 2,
       exportedAt: new Date().toISOString(),
-      state,
+      state: safeState,
       liked: favorites,
       playlists,
       aliases: player.exportAliases(),
@@ -2354,7 +2751,8 @@ async function importBackup() {
       throw new Error("Formato de respaldo no válido");
     }
     const aliasCount = data.aliases === undefined ? 0 : player.importAliases(data.aliases);
-    await api.saveState(data.state);
+    const { streamCache: _signedStreams, ...safeState } = data.state;
+    await api.saveState(safeState);
     liked = data.liked ?? [];
     likedIds = new Set(liked.map((track) => track.id));
     playlists = data.playlists ?? [];
@@ -2364,6 +2762,282 @@ async function importBackup() {
   } catch (err) {
     debug("backup:import-error", { error: String(err) });
     showToast(`No se pudo importar: ${String(err)}`, "error");
+  }
+}
+
+function openPrivacy() {
+  privacyStatus = "";
+  setText($("#privacy-status"), privacyStatus);
+  renderPrivacyState();
+  openModal("#privacy-modal", $<HTMLButtonElement>("#privacy-btn"));
+}
+
+function renderPrivacyState() {
+  const labels: Record<PrivacyAction, string> = {
+    history: "Borrando historial…",
+    cookies: "Borrando cookies…",
+    cache: "Borrando caché…",
+    diagnostics: "Exportando diagnóstico…",
+  };
+  const buttons: Record<PrivacyAction, HTMLButtonElement> = {
+    history: $<HTMLButtonElement>("#privacy-history"),
+    cookies: $<HTMLButtonElement>("#privacy-cookies"),
+    cache: $<HTMLButtonElement>("#privacy-cache"),
+    diagnostics: $<HTMLButtonElement>("#diagnostics-export"),
+  };
+  for (const [action, button] of Object.entries(buttons) as Array<[PrivacyAction, HTMLButtonElement]>) {
+    button.disabled = privacyBusy !== null;
+    button.setAttribute("aria-busy", String(privacyBusy === action));
+  }
+  if (privacyBusy) setText($("#privacy-status"), labels[privacyBusy]);
+  else setText($("#privacy-status"), privacyStatus);
+}
+
+async function clearLocalHistory() {
+  if (!window.confirm("¿Borrar el historial de escucha y las búsquedas recientes de este dispositivo? No se eliminarán playlists ni favoritos.")) return;
+  privacyBusy = "history";
+  renderPrivacyState();
+  try {
+    player.clearHistory();
+    recent = [];
+    try { localStorage.removeItem(RECENT_QUERIES_KEY); } catch { /* Sin almacenamiento local. */ }
+    privacyStatus = "Historial local borrado. Las playlists y favoritos se conservaron.";
+    renderContent();
+    showToast("Historial borrado", "success");
+  } catch (error) {
+    privacyStatus = "No se pudo borrar el historial. Inténtalo de nuevo.";
+    showToast(privacyStatus, "error");
+    debug("privacy:history-error", { error: String(error) });
+  } finally {
+    privacyBusy = null;
+    renderPrivacyState();
+  }
+}
+
+async function clearAccountCookies() {
+  if (!window.confirm("¿Borrar las cookies guardadas y desconectar la cuenta? Las playlists locales y el historial se conservarán.")) return;
+  privacyBusy = "cookies";
+  renderPrivacyState();
+  try {
+    await api.clearCookies();
+    player.setCookiesPath(null);
+    liked = [];
+    playlists = [];
+    likedIds.clear();
+    dislikedIds.clear();
+    setText($("#account-label"), "Sin iniciar sesión");
+    privacyStatus = "Cookies borradas. La cuenta quedó desconectada.";
+    renderContent();
+    showToast("Cookies borradas y cuenta desconectada", "success");
+  } catch (error) {
+    privacyStatus = "No se pudieron borrar las cookies. Comprueba los permisos e inténtalo de nuevo.";
+    showToast(privacyStatus, "error");
+    debug("privacy:cookies-error", { error: String(error) });
+  } finally {
+    privacyBusy = null;
+    renderPrivacyState();
+  }
+}
+
+function clearLocalCaches() {
+  if (!window.confirm("¿Borrar streams, portadas, alias y análisis guardados en este dispositivo? La reproducción y las playlists actuales se conservarán.")) return;
+  privacyBusy = "cache";
+  renderPrivacyState();
+  try {
+    player.clearCaches();
+    clearCoverCaches();
+    lyricsCache.clear();
+    resolvedArtistIds.clear();
+    resolvedAlbumIds.clear();
+    privacyStatus = "Caché local borrada. Las URLs firmadas no se guardan en el estado.";
+    showToast("Caché borrada", "success");
+  } catch (error) {
+    privacyStatus = "No se pudo completar la limpieza de caché. Inténtalo de nuevo.";
+    showToast(privacyStatus, "error");
+    debug("privacy:cache-error", { error: String(error) });
+  } finally {
+    privacyBusy = null;
+    renderPrivacyState();
+  }
+}
+
+async function exportDiagnostics() {
+  const path = $<HTMLInputElement>("#diagnostics-path").value.trim();
+  if (!path) {
+    privacyStatus = "Escribe la ruta del archivo de diagnóstico.";
+    renderPrivacyState();
+    $<HTMLInputElement>("#diagnostics-path").focus();
+    return;
+  }
+  if (!/\.(txt|log)$/i.test(path)) {
+    privacyStatus = "El diagnóstico debe terminar en .txt o .log.";
+    renderPrivacyState();
+    $<HTMLInputElement>("#diagnostics-path").focus();
+    return;
+  }
+  privacyBusy = "diagnostics";
+  renderPrivacyState();
+  try {
+    await api.exportDiagnostics(path);
+    privacyStatus = `Diagnóstico exportado en ${path}`;
+    debug("diagnostics:export", { path, covers: getCoverCacheStats() });
+    showToast(privacyStatus, "success");
+  } catch (error) {
+    privacyStatus = "No se pudo exportar el diagnóstico. Comprueba la ruta y los permisos de escritura.";
+    showToast(privacyStatus, "error");
+    debug("diagnostics:export-error", { path, error: String(error) });
+  } finally {
+    privacyBusy = null;
+    renderPrivacyState();
+  }
+}
+
+type OutputMediaDevices = MediaDevices & { selectAudioOutput?: () => Promise<MediaDeviceInfo> };
+
+function outputSelectionSupported(): boolean {
+  const setSinkId = (player.audio as unknown as { setSinkId?: unknown }).setSinkId;
+  const mediaDevices = (navigator as unknown as { mediaDevices?: { enumerateDevices?: unknown } }).mediaDevices;
+  return Boolean(mediaDevices && typeof mediaDevices.enumerateDevices === "function" && typeof setSinkId === "function");
+}
+
+function renderOutputStatus(message: string, error = false): void {
+  setText($("#output-device-status"), message);
+  $("#output-device-status").classList.toggle("field-status--error", error);
+}
+
+async function refreshOutputDevices(): Promise<void> {
+  const select = $<HTMLSelectElement>("#output-device");
+  const authorize = $<HTMLButtonElement>("#output-authorize");
+  if (!outputSelectionSupported()) {
+    outputDeviceSupported = false;
+    select.disabled = true;
+    authorize.hidden = true;
+    renderOutputStatus("WebView2 no permite cambiar la salida. Se conserva el dispositivo actual.", true);
+    return;
+  }
+  outputDeviceSupported = true;
+  outputDeviceBusy = true;
+  select.disabled = true;
+  authorize.disabled = true;
+  renderOutputStatus("Buscando dispositivos…");
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    outputDevices = devices.filter((device, index, all) => device.kind === "audiooutput" && all.findIndex((entry) => entry.deviceId === device.deviceId) === index);
+    select.replaceChildren(new Option("Predeterminado del sistema", ""));
+    outputDevices.forEach((device, index) => select.add(new Option(device.label || `Dispositivo de salida ${index + 1}`, device.deviceId)));
+    if (player.selectedOutputDeviceId && !outputDevices.some((device) => device.deviceId === player.selectedOutputDeviceId)) {
+      select.add(new Option("Dispositivo guardado no disponible", player.selectedOutputDeviceId));
+    }
+    select.value = player.selectedOutputDeviceId;
+    select.disabled = false;
+    authorize.hidden = !(navigator.mediaDevices as OutputMediaDevices).selectAudioOutput;
+    authorize.disabled = false;
+    const unnamed = outputDevices.some((device) => !device.label);
+    renderOutputStatus(player.outputError
+      ? player.outputError
+      : unnamed
+        ? "Algunos nombres requieren autorización de Windows. Si el cambio se rechaza, se conservará el dispositivo actual."
+        : outputDevices.length
+          ? "Selecciona la salida de audio. El cambio se aplica a la reproducción y a las mezclas."
+          : "No se detectaron salidas adicionales. Se usa el dispositivo del sistema.",
+      Boolean(player.outputError));
+  } catch (error) {
+    select.disabled = true;
+    authorize.hidden = true;
+    renderOutputStatus("No se pudieron enumerar las salidas de audio. Se conserva el dispositivo actual.", true);
+    debug("audio-output:enumerate-error", { error: String(error) });
+  } finally {
+    outputDeviceBusy = false;
+  }
+}
+
+async function applySelectedOutput(): Promise<void> {
+  const select = $<HTMLSelectElement>("#output-device");
+  const previous = player.selectedOutputDeviceId;
+  const label = select.selectedOptions[0]?.textContent ?? "Predeterminado del sistema";
+  outputDeviceBusy = true;
+  select.disabled = true;
+  $<HTMLButtonElement>("#output-authorize").disabled = true;
+  renderOutputStatus("Aplicando dispositivo de salida…");
+  try {
+    await player.setOutputDevice(select.value);
+    renderOutputStatus(select.value ? `Salida aplicada: ${label}` : "Usando el dispositivo predeterminado del sistema.");
+    showToast(`Salida de audio: ${label}`, "success");
+  } catch (error) {
+    select.value = previous;
+    renderOutputStatus(error instanceof Error ? error.message : "No se pudo cambiar la salida. Se conserva el dispositivo actual.", true);
+  } finally {
+    outputDeviceBusy = false;
+    select.disabled = false;
+    $<HTMLButtonElement>("#output-authorize").disabled = false;
+  }
+}
+
+async function authorizeOutputDevice(): Promise<void> {
+  const mediaDevices = navigator.mediaDevices as OutputMediaDevices;
+  if (!mediaDevices.selectAudioOutput) return;
+  outputDeviceBusy = true;
+  $<HTMLSelectElement>("#output-device").disabled = true;
+  $<HTMLButtonElement>("#output-authorize").disabled = true;
+  renderOutputStatus("Esperando la autorización de Windows…");
+  try {
+    const device = await mediaDevices.selectAudioOutput();
+    await player.setOutputDevice(device.deviceId);
+    await refreshOutputDevices();
+    $<HTMLSelectElement>("#output-device").value = device.deviceId;
+    renderOutputStatus(`Salida autorizada y aplicada: ${device.label || "Dispositivo elegido"}`);
+    showToast("Dispositivo de salida autorizado", "success");
+  } catch (error) {
+    const cancelled = error instanceof DOMException && error.name === "AbortError";
+    renderOutputStatus(cancelled ? "Selección cancelada. Se conserva el dispositivo actual." : "Windows no permitió elegir otra salida. Se conserva el dispositivo actual.", !cancelled);
+  } finally {
+    outputDeviceBusy = false;
+    $<HTMLSelectElement>("#output-device").disabled = false;
+    $<HTMLButtonElement>("#output-authorize").disabled = false;
+  }
+}
+
+function setupMediaSession(): void {
+  if (!("mediaSession" in navigator)) return;
+  const actions: Array<[MediaSessionAction, () => void]> = [
+    ["play", () => { player.handleMediaCommand("play", "session"); }],
+    ["pause", () => { player.handleMediaCommand("pause", "session"); }],
+    ["previoustrack", () => { player.handleMediaCommand("previoustrack", "session"); }],
+    ["nexttrack", () => { player.handleMediaCommand("nexttrack", "session"); }],
+  ];
+  for (const [action, handler] of actions) {
+    try { navigator.mediaSession.setActionHandler(action, handler); } catch { /* Acción no soportada por este runtime. */ }
+  }
+  try {
+    navigator.mediaSession.setActionHandler("seekto", (details) => {
+      if (details.seekTime != null) player.seekTo(details.seekTime);
+    });
+  } catch { /* WebView2 puede no exponer seekto. */ }
+}
+
+function syncMediaSession(): void {
+  if (!("mediaSession" in navigator)) return;
+  const track = player.current;
+  try {
+    const trackId = track?.id ?? "";
+    if (trackId !== lastMediaSessionTrackId) {
+      lastMediaSessionTrackId = trackId;
+      if (track && typeof MediaMetadata !== "undefined") {
+        const artwork256 = getArtworkUrl(track.thumbnail, 256);
+        const artwork512 = getArtworkUrl(track.thumbnail, 512);
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: track.title,
+          artist: track.artist,
+          album: track.album ?? "",
+          artwork: [artwork256, artwork512].filter(Boolean).map((src, index) => ({ src, sizes: index ? "512x512" : "256x256" })),
+        });
+      } else {
+        navigator.mediaSession.metadata = null;
+      }
+    }
+    navigator.mediaSession.playbackState = player.isPlaying ? "playing" : track ? "paused" : "none";
+  } catch {
+    // Media Session es complementario; un runtime limitado no bloquea la reproducción.
   }
 }
 
@@ -2484,6 +3158,7 @@ function updateNowPlayingTrack() {
   npArtist.textContent = track.artist;
   npArtist.disabled = !artists.length;
   npArtist.title = artists.length > 1 ? "Elegir artista" : artists.length === 1 ? `Abrir página de ${artists[0].name}` : "Artista no disponible";
+  npArtist.setAttribute("aria-label", `${track.artist}. ${artists.length > 1 ? "Elegir artista" : artists.length === 1 ? `Abrir página de ${artists[0].name}` : "Artista no disponible"}`);
   npArtist.setAttribute("aria-haspopup", "menu");
   npArtist.setAttribute("aria-expanded", "false");
   window.clearTimeout(manualTimer);
@@ -2989,6 +3664,7 @@ function bindEvents() {
     if (event.button !== 0 || (event.target as HTMLElement).closest("button")) return;
     openNowPlaying(event.currentTarget as HTMLElement);
   });
+  $<HTMLButtonElement>("#np-open").onclick = () => openNowPlaying($<HTMLButtonElement>("#np-open"));
   $<HTMLButtonElement>("#np-title").onclick = () => {
     const track = player.current;
     if (track) openAlbumByTrack(track);
@@ -3281,20 +3957,60 @@ function bindEvents() {
   $<HTMLButtonElement>("#btn-login-done").onclick = () => void completeLogin();
   $<HTMLButtonElement>("#cookies-close").onclick = closeCookies;
   $<HTMLButtonElement>("#cookies-save").onclick = () => void importCookies();
+  $<HTMLButtonElement>("#privacy-btn").onclick = openPrivacy;
+  $<HTMLButtonElement>("#privacy-close").onclick = closeTopModal;
+  $<HTMLButtonElement>("#privacy-history").onclick = () => void clearLocalHistory();
+  $<HTMLButtonElement>("#privacy-cookies").onclick = () => void clearAccountCookies();
+  $<HTMLButtonElement>("#privacy-cache").onclick = clearLocalCaches;
+  $<HTMLButtonElement>("#diagnostics-export").onclick = () => void exportDiagnostics();
+  $<HTMLButtonElement>("#playlist-editor-close").onclick = closePlaylistEditor;
+  $<HTMLButtonElement>("#playlist-editor-cancel").onclick = closePlaylistEditor;
+  $<HTMLFormElement>("#playlist-editor-form").onsubmit = (event) => {
+    event.preventDefault();
+    void savePlaylistEditor();
+  };
+  $<HTMLButtonElement>("#playlist-picker-close").onclick = closePlaylistPicker;
+  $<HTMLButtonElement>("#playlist-picker-create").onclick = () => {
+    const track = pendingPlaylistTrack;
+    const opener = playlistPickerOpener;
+    closePlaylistPicker();
+    pendingPlaylistTrack = track;
+    openPlaylistEditor("create", null, opener ?? undefined);
+  };
+  $<HTMLButtonElement>("#eq-toggle").onclick = () => void player.setEqEnabled(!player.eqIsEnabled).then(renderEq);
+  $<HTMLSelectElement>("#eq-preset").onchange = (event) => {
+    const values = EQ_PRESETS[(event.target as HTMLSelectElement).value];
+    if (!values) return;
+    eqDraft = [...values];
+    updateEqControls();
+    if (player.eqIsEnabled) void applyEqDraft();
+  };
+  $<HTMLButtonElement>("#eq-reset").onclick = () => {
+    eqDraft = [...EQ_PRESETS.flat];
+    updateEqControls();
+    if (player.eqIsEnabled) void applyEqDraft();
+  };
+  $<HTMLSelectElement>("#output-device").onchange = () => void applySelectedOutput();
+  $<HTMLButtonElement>("#output-authorize").onclick = () => void authorizeOutputDevice();
   $<HTMLButtonElement>("#cookies-clear").onclick = () => {
-    if (!window.confirm("¿Desconectar la cuenta? Se dejará de usar la sesión guardada.")) return;
-    $<HTMLInputElement>("#cookies-path").value = "";
-    void api.setCookies(null);
-    player.setCookiesPath(null);
-    $<HTMLElement>("#account-label").textContent = "Sin iniciar sesión";
-    liked = [];
-    recent = [];
-    playlists = [];
-    likedIds.clear();
-    dislikedIds.clear();
-    closeCookies();
-    renderContent();
-    showToast("Cuenta desconectada", "success");
+    if (!window.confirm("¿Borrar las cookies guardadas y desconectar la cuenta? El historial y las playlists locales se conservarán.")) return;
+    const button = $<HTMLButtonElement>("#cookies-clear");
+    button.disabled = true;
+    void api.clearCookies().then(() => {
+      $<HTMLInputElement>("#cookies-path").value = "";
+      player.setCookiesPath(null);
+      $<HTMLElement>("#account-label").textContent = "Sin iniciar sesión";
+      liked = [];
+      playlists = [];
+      likedIds.clear();
+      dislikedIds.clear();
+      closeCookies();
+      renderContent();
+      showToast("Cookies borradas y cuenta desconectada", "success");
+    }).catch((error) => {
+      showToast("No se pudieron borrar las cookies. Inténtalo de nuevo.", "error");
+      debug("privacy:cookies-error", { error: String(error) });
+    }).finally(() => { button.disabled = false; });
   };
 
   const win = getCurrentWindow();
@@ -3310,12 +4026,6 @@ function bindEvents() {
     const shortcutsOpen = !shortcutsModal.classList.contains("hidden");
     const statsOpen = !statsModal.classList.contains("hidden");
     const contextMenu = $<HTMLElement>("#context-menu");
-    const nexus = $<HTMLElement>(".now-playing");
-    if (!npViewOpen && event.target === nexus && (event.key === "Enter" || event.code === "Space")) {
-      event.preventDefault();
-      openNowPlaying(nexus);
-      return;
-    }
     const targetEl = event.target as HTMLElement;
     const typing = targetEl.tagName === "INPUT" || targetEl.tagName === "TEXTAREA" || targetEl.isContentEditable;
     const searchShortcut = (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k";
@@ -3386,20 +4096,22 @@ function bindEvents() {
   });
 
   void listen<string>("media-control", (event) => {
-    if (event.payload === "playpause") player.toggle();
-    else if (event.payload === "next") player.next();
-    else if (event.payload === "prev") player.prev();
+    if (event.payload === "playpause") player.handleMediaCommand("playpause", "global");
+    else if (event.payload === "next") player.handleMediaCommand("nexttrack", "global");
+    else if (event.payload === "prev") player.handleMediaCommand("previoustrack", "global");
   });
 }
 
 async function start() {
   showSkeleton("hero");
+  setupMediaSession();
   await player.init();
   void api.updateYtdlp().then((result) => debug("ytdlp:update", result)).catch((error) => debug("ytdlp:error", { error: String(error) }));
   void appDataDir().then((dir) => {
     const input = $<HTMLInputElement>("#backup-path");
     const separator = dir.endsWith("\\") || dir.endsWith("/") ? "" : "\\";
     input.value = `${dir}${separator}yt-music-backup.json`;
+    $<HTMLInputElement>("#diagnostics-path").value = `${dir}${separator}sonqo-diagnostics.txt`;
   }).catch(() => undefined);
   const rateSelect = $<HTMLSelectElement>("#playback-rate");
   rateSelect.value = String(player.playbackRateValue);
@@ -3422,6 +4134,7 @@ async function start() {
   $<HTMLButtonElement>("#ab-clear").onclick = clearAb;
   renderAbStatus();
   $<HTMLButtonElement>("#btn-dj").onclick = () => {
+    eqDraft = player.eqValues;
     renderDj();
     renderDjSession();
     openModal("#dj-modal", $<HTMLButtonElement>("#btn-dj"));
@@ -3465,6 +4178,10 @@ async function start() {
     openModal("#replacement-modal", $<HTMLButtonElement>("#btn-play"));
   };
   player.onAlternativeEvent = (detail) => debug("stream:alternative", detail);
+  player.onEqFallback = (message) => showToast(message, "error");
+  player.onOutputDeviceError = (message) => showToast(message, "error");
+  (navigator.mediaDevices as Partial<MediaDevices> | undefined)?.addEventListener?.("devicechange", () => void refreshOutputDevices());
+  void refreshOutputDevices();
   $<HTMLButtonElement>("#replacement-close").onclick = () => {
     closeTopModal();
     alternativePrompt = null;

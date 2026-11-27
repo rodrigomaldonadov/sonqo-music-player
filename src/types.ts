@@ -21,6 +21,14 @@ export interface Playlist {
   count: number;
 }
 
+export interface LocalPlaylist {
+  id: string;
+  title: string;
+  tracks: Track[];
+  createdAt?: string;
+  updatedAt?: string;
+}
+
 export interface StreamCacheEntry {
   url: string;
   at: number;
@@ -49,8 +57,10 @@ export interface PersistedState {
   streamCache?: Record<string, StreamCacheEntry>;
   playbackRate?: number | null;
   normalizationLufs?: number | null;
+  outputDeviceId?: string | null;
   crossfadeMode?: "auto" | number | null;
   listeningStats?: ListeningStats | null;
+  localPlaylists?: LocalPlaylist[];
 }
 
 export interface LyricLineData {

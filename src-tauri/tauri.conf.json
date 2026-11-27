@@ -1,19 +1,19 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "yt music player",
+  "productName": "Sonqo",
   "version": "0.2.0",
   "identifier": "com.ytmusicme.player",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1421",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run build && powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/build-python-sidecar.ps1",
     "frontendDist": "../dist"
   },
   "app": {
     "windows": [
       {
         "label": "main",
-        "title": "yt music player",
+        "title": "Sonqo",
         "width": 1180,
         "height": 760,
         "minWidth": 860,
@@ -26,7 +26,7 @@
       },
       {
         "label": "login",
-        "title": "Iniciar sesión en YouTube Music",
+        "title": "Sonqo — Iniciar sesión",
         "url": "https://music.youtube.com",
         "width": 1050,
         "height": 720,
@@ -37,19 +37,46 @@
       }
     ],
     "security": {
-      "csp": null
+      "capabilities": ["default", "login"],
+      "csp": {
+        "default-src": ["'self'"],
+        "script-src": ["'self'"],
+        "style-src": ["'self'", "'unsafe-inline'"],
+        "img-src": ["'self'", "data:", "blob:", "https://*.ytimg.com", "https://yt3.googleusercontent.com", "https://*.ggpht.com"],
+        "media-src": ["'self'", "data:", "blob:", "http://127.0.0.1:*", "https://*.googlevideo.com"],
+        "connect-src": ["'self'", "ipc:", "http://ipc.localhost", "data:", "blob:"],
+        "font-src": ["'self'", "data:"],
+        "object-src": ["'none'"],
+        "base-uri": ["'self'"],
+        "form-action": ["'self'"],
+        "frame-ancestors": ["'none'"]
+      },
+      "devCsp": {
+        "default-src": ["'self'"],
+        "script-src": ["'self'"],
+        "style-src": ["'self'", "'unsafe-inline'"],
+        "img-src": ["'self'", "data:", "blob:", "https://*.ytimg.com", "https://yt3.googleusercontent.com", "https://*.ggpht.com"],
+        "media-src": ["'self'", "data:", "blob:", "http://127.0.0.1:*", "https://*.googlevideo.com"],
+        "connect-src": ["'self'", "ipc:", "http://ipc.localhost", "ws://localhost:1421", "ws://127.0.0.1:1421", "data:", "blob:"],
+        "font-src": ["'self'", "data:"],
+        "object-src": ["'none'"],
+        "base-uri": ["'self'"],
+        "form-action": ["'self'"],
+        "frame-ancestors": ["'none'"]
+      }
     }
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["nsis"],
     "icon": [
-      "icons/32x32.png",
-      "icons/128x128.png",
-      "icons/128x128@2x.png",
-      "icons/icon.ico",
-      "icons/icon.png"
+      "icons/sonqo-32.png",
+      "icons/sonqo-128.png",
+      "icons/sonqo-128@2x.png",
+      "icons/sonqo.ico",
+      "icons/sonqo-icon.png"
     ],
-    "resources": ["../ytm_bridge.py"]
+    "resources": ["../ytm_bridge.py"],
+    "externalBin": ["binaries/ytm-bridge"]
   }
 }

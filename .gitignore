@@ -1,18 +1,32 @@
 # Dependencias y build
 node_modules/
 dist/
+build/
 .vite/
 *.tsbuildinfo
 
-# Tauri / Rust
+# Python / PyInstaller
+__pycache__/
+*.py[cod]
+*.spec
+.pyinstaller/
+.venv/
+venv/
+
+# Tauri / Rust y sidecars generados
 src-tauri/target/
 src-tauri/gen/
 src-tauri/.cargo/
+src-tauri/binaries/
 
 # Copias y registros
 src_backup/
 *.log
 debug.log
+
+# Firmas del actualizador
+*.key
+.tauri/
 
 # Entornos y archivos locales
 .env

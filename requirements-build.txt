@@ -1,0 +1,5 @@
+# Dependencias runtime del puente.
+-r requirements.txt
+
+# Empaquetado del sidecar; el script de build no instala paquetes automáticamente.
+pyinstaller>=6.11,<7

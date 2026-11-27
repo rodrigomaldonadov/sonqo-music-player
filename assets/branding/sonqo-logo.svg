@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 512" role="img" aria-labelledby="title desc">
+  <title id="title">Sonqo</title>
+  <desc id="desc">Logo de Sonqo con símbolo de onda de audio y wordmark sonqo.</desc>
+  <defs>
+    <mask id="wave-cut">
+      <rect width="512" height="512" fill="white"/>
+      <path d="M138 220 C176 158 204 282 242 220 S308 158 346 220" fill="none" stroke="black" stroke-width="26" stroke-linecap="round"/>
+    </mask>
+  </defs>
+  <g transform="translate(48 96) scale(.625)">
+    <rect width="512" height="512" rx="112" fill="#0B0B10"/>
+    <circle cx="236" cy="220" r="132" fill="none" stroke="#F26B5E" stroke-width="42" stroke-linecap="round" mask="url(#wave-cut)"/>
+    <path d="M318 306 L318 416" fill="none" stroke="#F26B5E" stroke-width="42" stroke-linecap="round"/>
+    <circle cx="318" cy="416" r="21" fill="#F26B5E"/>
+  </g>
+  <text x="420" y="322" fill="#F5F3F1" font-family="Inter, 'Segoe UI', Arial, sans-serif" font-size="176" font-weight="650" letter-spacing="5">sonqo</text>
+</svg>

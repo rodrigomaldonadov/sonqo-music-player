@@ -1,0 +1,163 @@
+name: Sonqo · CI Windows
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sonqo-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  PYTHONUTF8: "1"
+
+jobs:
+  validaciones-windows:
+    name: Pruebas y build en Windows
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout de Sonqo
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Configurar Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-build.txt
+
+      - name: Configurar Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Instalar dependencias Node
+        run: npm ci
+
+      - name: Instalar dependencias Python y de empaquetado
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-build.txt
+
+      - name: Pruebas Python
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Pruebas de recuperación del reproductor
+        run: npm run test:recovery
+
+      - name: Validar JSON versionado
+        run: >-
+          python -c "import json,pathlib,subprocess;
+          files=subprocess.check_output(['git','ls-files','--','*.json'],text=True).splitlines();
+          [json.loads(pathlib.Path(f).read_text(encoding='utf-8-sig')) for f in files];
+          print(f'JSON valido: {len(files)} archivos')"
+
+      - name: Comprobar archivos sensibles no versionados
+        run: >-
+          python -c "import pathlib,subprocess;
+          files=subprocess.check_output(['git','ls-files'],text=True).splitlines();
+          names=['.env','cookies.txt','id_rsa','id_ed25519'];
+          suffixes=['.auth.json','.pem','.p12','.pfx','.key'];
+          bad=[f for f in files if ((pathlib.PurePosixPath(f).name.startswith('.env.') and not pathlib.PurePosixPath(f).name.startswith('.env.example')) or pathlib.PurePosixPath(f).name in names or f.endswith(tuple(suffixes)))];
+          assert not bad, 'Archivos sensibles versionados: '+', '.join(bad);
+          print('Higiene de nombres sensibles: correcta')"
+
+      - name: Build del frontend
+        run: npm run build
+
+      - name: Instalar Chromium para accesibilidad
+        run: npx playwright install chromium
+
+      - name: Auditoría de accesibilidad
+        run: npm run test:a11y
+
+      - name: Construir sidecar PyInstaller
+        run: powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/build-python-sidecar.ps1 -TargetTriple x86_64-pc-windows-msvc
+
+      - name: Prueba de humo del sidecar
+        shell: pwsh
+        run: |
+          $sidecar = Get-ChildItem src-tauri/binaries/ytm-bridge-*.exe | Select-Object -First 1
+          if (-not $sidecar) { throw "No se generó el sidecar de Sonqo" }
+          & $sidecar.FullName auth
+          if ($LASTEXITCODE -ne 0) { throw "El sidecar de Sonqo no respondió al comando auth" }
+          $proxyError = & $sidecar.FullName audio_proxy "../etc" "0,0,0,0,0,0,0,0,0,0"
+          if ($LASTEXITCODE -eq 0 -or ($proxyError -join "") -notmatch '"error"') {
+            throw "El sidecar de Sonqo no incluye o no valida audio_proxy"
+          }
+          $global:LASTEXITCODE = 0
+
+      - name: Comprobación Rust
+        run: cargo check --locked --manifest-path src-tauri/Cargo.toml
+
+      - name: Pruebas Rust
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+  auditorias:
+    name: Auditorías informativas sin secretos
+    runs-on: windows-latest
+    timeout-minutes: 45
+    continue-on-error: true
+
+    steps:
+      - name: Checkout de Sonqo
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Configurar Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-build.txt
+
+      - name: Configurar Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Instalar dependencias para auditoría
+        run: |
+          npm ci
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-build.txt pip-audit
+
+      - name: Auditoría npm
+        continue-on-error: true
+        run: npm audit --audit-level=high
+
+      - name: Auditoría Python
+        continue-on-error: true
+        run: python -m pip_audit --requirement requirements-build.txt --progress-spinner off
+
+      - name: Instalar cargo-audit
+        continue-on-error: true
+        run: cargo install cargo-audit --locked
+
+      - name: Auditoría Rust
+        if: always()
+        continue-on-error: true
+        working-directory: src-tauri
+        run: cargo audit

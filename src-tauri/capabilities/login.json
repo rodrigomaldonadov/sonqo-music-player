@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "login",
+  "description": "Ventana remota de inicio de sesión sin permisos de APIs Tauri",
+  "windows": ["login"],
+  "permissions": []
+}

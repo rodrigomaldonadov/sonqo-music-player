@@ -5,7 +5,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from ytm_bridge import _force_update_ytdlp, _resolve_stream, _stream_once, stream, update_ytdlp
+from ytm_bridge import _force_update_ytdlp, _resolve_stream, _stream_once, liked, stream, update_ytdlp
 
 
 class StreamResolutionTests(unittest.TestCase):
@@ -63,6 +63,38 @@ class StreamResolutionTests(unittest.TestCase):
         self.assertIn("node:C:\\Program Files\\nodejs\\node.exe", cmd)
         self.assertIn("--remote-components", cmd)
         self.assertIn("ejs:github", cmd)
+
+    @patch("ytm_bridge.subprocess.run")
+    @patch("ytm_bridge.shutil.which", return_value=None)
+    @patch("yt_dlp.YoutubeDL")
+    @patch("ytm_bridge.sys.frozen", True, create=True)
+    def test_frozen_sidecar_uses_yt_dlp_api(self, downloader, which, run):
+        instance = downloader.return_value.__enter__.return_value
+        instance.extract_info.return_value = {"url": "https://example.invalid/videoplayback"}
+
+        url, reason = _resolve_stream("VIDEO", None, "bestaudio")
+
+        self.assertEqual(url, "https://example.invalid/videoplayback")
+        self.assertEqual(reason, "")
+        run.assert_not_called()
+        instance.extract_info.assert_called_once()
+
+    @patch("ytm_bridge.subprocess.run")
+    @patch("ytm_bridge.shutil.which", return_value=None)
+    @patch("yt_dlp.YoutubeDL")
+    @patch("ytm_bridge.sys.frozen", True, create=True)
+    def test_frozen_liked_playlist_uses_yt_dlp_api(self, downloader, which, run):
+        instance = downloader.return_value.__enter__.return_value
+        instance.extract_info.return_value = {
+            "entries": [{"id": "VIDEO", "title": "Canción", "channel": "Artista", "duration": 185}]
+        }
+
+        result = liked("cookies.txt")
+
+        self.assertEqual(result[0]["id"], "VIDEO")
+        self.assertEqual(result[0]["duration"], "3:05")
+        self.assertEqual(downloader.call_args.args[0]["extract_flat"], "in_playlist")
+        run.assert_not_called()
 
     @patch("ytm_bridge.subprocess.run")
     def test_skips_manifest_and_returns_direct_url(self, run):
@@ -164,6 +196,15 @@ class StreamResolutionTests(unittest.TestCase):
 
 
 class ForcedUpdateTests(unittest.TestCase):
+    @patch("ytm_bridge.subprocess.run")
+    @patch("ytm_bridge.sys.frozen", True, create=True)
+    def test_frozen_sidecar_does_not_run_pip(self, run):
+        result = update_ytdlp(force=True)
+
+        self.assertEqual(result["updated"], False)
+        self.assertIn("Sonqo", result["error"])
+        run.assert_not_called()
+
     @patch("ytm_bridge.update_ytdlp", return_value={"updated": True})
     def test_throttles_forced_updates_across_processes(self, update):
         with tempfile.TemporaryDirectory() as tmp, patch(

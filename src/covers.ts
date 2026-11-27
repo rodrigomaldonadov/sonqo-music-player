@@ -1,11 +1,23 @@
 import type { Track } from "./types";
 
+const IMAGE_CACHE_LIMIT = 80;
 const cache = new Map<string, string>();
 const pending = new Map<string, Promise<string>>();
 const imageCache = new Map<string, HTMLImageElement>();
+let cacheGeneration = 0;
 const FALLBACK_COVER = `data:image/svg+xml,${encodeURIComponent(
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="12" fill="#17171f"/><path d="M25 45V23l20-4v22M25 27l20-4" fill="none" stroke="#f26b5e" stroke-width="4" stroke-linecap="round"/><ellipse cx="20" cy="46" rx="6" ry="4.5" fill="#f26b5e"/><ellipse cx="40" cy="42" rx="6" ry="4.5" fill="#f26b5e"/></svg>',
 )}`;
+
+function rememberLimited<T>(map: Map<string, T>, key: string, value: T): void {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > IMAGE_CACHE_LIMIT) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
 
 function candidates(url: string, pixels: number): string[] {
   const normalized = url.startsWith("//") ? `https:${url}` : url;
@@ -43,7 +55,11 @@ function isLetterboxed(url: string): boolean {
 
 function loadImage(url: string): Promise<HTMLImageElement | null> {
   const cached = imageCache.get(url);
-  if (cached?.complete && cached.naturalWidth > 0) return Promise.resolve(cached);
+  if (cached?.complete && cached.naturalWidth > 0) {
+    rememberLimited(imageCache, url, cached);
+    return Promise.resolve(cached);
+  }
+  const generation = cacheGeneration;
   return new Promise((resolve) => {
     const image = new Image();
     let settled = false;
@@ -59,7 +75,7 @@ function loadImage(url: string): Promise<HTMLImageElement | null> {
     image.crossOrigin = "anonymous";
     image.referrerPolicy = "no-referrer";
     image.onload = () => {
-      imageCache.set(url, image);
+      if (generation === cacheGeneration) rememberLimited(imageCache, url, image);
       finish(image);
     };
     image.onerror = () => finish(null);
@@ -93,20 +109,24 @@ export function getCoverUrl(track: Track, size: number): string {
   const pixels = Math.round(size * (window.devicePixelRatio || 1));
   const key = `${track.id}:${pixels}`;
   const known = cache.get(key);
-  if (known) return known;
+  if (known) {
+    rememberLimited(cache, key, known);
+    return known;
+  }
   const urls = candidates(track.thumbnail, pixels);
   if (!urls.length) return FALLBACK_COVER;
-  if (!pending.has(key)) {
-    pending.set(
-      key,
-      probe(urls).then((url) => {
-        const resolved = url || FALLBACK_COVER;
-        cache.set(key, resolved);
-        pending.delete(key);
+  if (!pending.has(key) && pending.size < IMAGE_CACHE_LIMIT) {
+    const generation = cacheGeneration;
+    const task = probe(urls).then((url) => {
+      if (generation === cacheGeneration) {
+        rememberLimited(cache, key, url || FALLBACK_COVER);
         window.dispatchEvent(new CustomEvent("cover-ready"));
-        return resolved;
-      }),
-    );
+      }
+      return url || FALLBACK_COVER;
+    }).finally(() => {
+      if (pending.get(key) === task) pending.delete(key);
+    });
+    pending.set(key, task);
   }
   return urls[0] ?? FALLBACK_COVER;
 }
@@ -153,7 +173,11 @@ function hueDistance(a: number, b: number): number {
 /** Paleta perceptual de una portada, reutilizando la imagen ya cargada. */
 export function getPalette(url: string): Promise<CoverPalette> {
   const cached = paletteCache.get(url);
-  if (cached) return Promise.resolve(cached);
+  if (cached) {
+    rememberLimited(paletteCache, url, cached);
+    return Promise.resolve(cached);
+  }
+  const generation = cacheGeneration;
   return loadImage(url).then(async (image) => {
     if (!image) return FALLBACK;
     try {
@@ -187,10 +211,27 @@ export function getPalette(url: string): Promise<CoverPalette> {
         text: Math.min(0.68, Math.max(0.5, p.l)) >= 0.59 ? "#08080c" : "#ffffff",
         mono,
       };
-      paletteCache.set(url, palette);
+      if (generation === cacheGeneration) rememberLimited(paletteCache, url, palette);
       return palette;
     } catch {
       return FALLBACK;
     }
   });
+}
+
+export function clearCoverCaches(): void {
+  cacheGeneration += 1;
+  cache.clear();
+  pending.clear();
+  imageCache.clear();
+  paletteCache.clear();
+}
+
+export function getCoverCacheStats(): { images: number; urls: number; palettes: number; pending: number } {
+  return {
+    images: imageCache.size,
+    urls: cache.size,
+    palettes: paletteCache.size,
+    pending: pending.size,
+  };
 }
